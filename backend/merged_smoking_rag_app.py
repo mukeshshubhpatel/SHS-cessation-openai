@@ -52,6 +52,13 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
 from collections import Counter
 from openai import OpenAI
+from core.context_manager import ContextManager
+from core.prompt_builder import PromptBuilder
+from core.system_prompt import MEDICAL_PREFIX
+from core.token_budget import TokenBudgeter
+from core.retrieval_manager import RetrievalManager
+from core.conversation_summarizer import ConversationSummarizer
+from core.memory_store import MemoryStore
 
 # ── SSL cert fix ───────────────────────────────────────────────────────────────
 # SSL_CERT_FILE may point to a stale venv path.  Replace with active certifi.
@@ -86,7 +93,8 @@ except Exception:
 
 # ── conversation + orchestration imports (Mukesh's stack) ─────────────────────
 try:
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "SHS_chatbot_pinecone-main"))
+    legacy_dir = Path(__file__).resolve().parents[1] / "legacy" / "shs_chatbot_pinecone"
+    sys.path.insert(0, str(legacy_dir))
     from conversation_manager import conversation_manager as _conv_manager, ConversationState  # pyright: ignore[reportMissingImports]
 except Exception:
     _conv_manager = None
@@ -119,6 +127,7 @@ logger = logging.getLogger(__name__)
 # All log files live in a 'logs/' subdirectory next to this script.
 LOG_DIR = Path(__file__).parent / "logs"
 LOG_DIR.mkdir(exist_ok=True)
+DB_PATH = LOG_DIR / "conversation_memory.sqlite"
 
 QUESTIONS_LOG    = LOG_DIR / "questions_log.csv"
 FEEDBACK_LOG     = LOG_DIR / "feedback_log.csv"
@@ -126,16 +135,6 @@ HALLUCINATION_LOG = LOG_DIR / "hallucination_errors.log"
 FACT_CHECK_LOG   = LOG_DIR / "fact_check_failures.log"
 SAFETY_LOG       = LOG_DIR / "safety_rewrites.log"
 PIPELINE_ERR_LOG = LOG_DIR / "pipeline_errors.log"
-
-# CRITICAL FIX: All Ollama prompts must start with this prefix to ground
-# the model in evidence-based medicine and prevent hallucinated terminology.
-MEDICAL_PREFIX = (
-    "You are a medically accurate health educator specialising in secondhand smoke (SHS) "
-    "and its effects on children's health. You help parents understand SHS risks and "
-    "support them in quitting smoking to protect their child. "
-    "Only state facts supported by CDC, NHS, or WHO guidelines. "
-    "Do not invent terminology. Respond in English only.\n\n"
-)
 
 MODEL = "gpt-4o-mini"
 _ENV_PATH = Path(__file__).parent / ".env"
@@ -1847,6 +1846,7 @@ class RAGKnowledgeLayer:
         temperature: float = 0.1,
         stream_placeholder=None,
         num_predict: int = 250,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> str:
         """
         Send the age-aware prompt to Ollama.
@@ -1864,14 +1864,15 @@ class RAGKnowledgeLayer:
             return "Error: OPENAI_API_KEY is not configured."
 
         try:
+            payload_messages = messages or [
+                {"role": "system", "content": MEDICAL_PREFIX.strip()},
+                {"role": "user", "content": prompt},
+            ]
             use_stream = stream_placeholder is not None
             if use_stream:
                 stream = _openai_client.chat.completions.create(
                     model=model,
-                    messages=[
-                        {"role": "system", "content": MEDICAL_PREFIX.strip()},
-                        {"role": "user", "content": prompt},
-                    ],
+                    messages=payload_messages,
                     temperature=temperature,
                     max_tokens=num_predict,
                     stream=True,
@@ -1890,10 +1891,7 @@ class RAGKnowledgeLayer:
 
             response = _openai_client.chat.completions.create(
                 model=model,
-                messages=[
-                    {"role": "system", "content": MEDICAL_PREFIX.strip()},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=payload_messages,
                 temperature=temperature,
                 max_tokens=num_predict,
                 timeout=120,
@@ -2210,6 +2208,21 @@ def is_simple_formatting_query(query: str) -> bool:
     return False
 
 
+def is_shs_relevant_query(query: str) -> bool:
+    """
+    Return True when query is likely related to smoking/SHS/cessation.
+    Unrelated queries should not block on heavy RAG initialisation.
+    """
+    q = (query or "").lower()
+    shs_terms = [
+        "smoke", "smoking", "secondhand", "second hand", "shs", "ets", "thirdhand",
+        "third hand", "nicotine", "cigarette", "tobacco", "vape", "vaping",
+        "quit", "cessation", "asthma", "sids", "lung", "passive smoke",
+        "child", "baby", "infant", "parent", "caregiver",
+    ]
+    return any(term in q for term in shs_terms)
+
+
 def detect_medication_mention(query: str) -> tuple[bool, str]:
     """
     Detect if query mentions any medications.
@@ -2286,6 +2299,11 @@ def get_rag_layer() -> "RAGKnowledgeLayer":
     and Pinecone connection are initialised exactly once per server restart.
     """
     return RAGKnowledgeLayer()
+
+
+@st.cache_resource
+def get_memory_store() -> MemoryStore:
+    return MemoryStore(DB_PATH)
 
 
 def show_admin_stats() -> None:
@@ -2433,12 +2451,47 @@ def main() -> None:
     if "model_available" not in st.session_state:
         available_models = RAGKnowledgeLayer.list_ollama_models()
         st.session_state.model_available = MODEL in available_models
+    if "rag_bootstrap_done" not in st.session_state:
+        with st.spinner("Initializing knowledge base (RAG) ..."):
+            try:
+                _boot_rag = get_rag_layer()
+                st.session_state.rag_is_ready = _boot_rag.is_ready
+                st.session_state.rag_error = _boot_rag.error_message or ""
+            except Exception as e:
+                st.session_state.rag_is_ready = False
+                st.session_state.rag_error = str(e)
+                log_pipeline_error(f"RAG bootstrap failed: {e}")
+        st.session_state.rag_bootstrap_done = True
 
     filter_system: SmokingContentFilter = st.session_state.content_filter
     h_guard: HallucinationGuard = st.session_state.hallucination_guard
     fc: FactChecker = st.session_state.fact_checker
     sf: SafetyFilter = st.session_state.safety_filter
     conf_calc: ConfidenceCalculator = st.session_state.confidence_calc
+    if "session_id" not in st.session_state:
+        st.session_state.session_id = hashlib.md5(
+            f"{datetime.utcnow().isoformat()}-{user_age}".encode("utf-8")
+        ).hexdigest()[:16]
+    if "context_manager" not in st.session_state:
+        st.session_state.context_manager = ContextManager(recent_min=4, recent_max=8)
+    if "summarizer" not in st.session_state:
+        st.session_state.summarizer = ConversationSummarizer()
+    if "token_budgeter" not in st.session_state:
+        st.session_state.token_budgeter = TokenBudgeter(max_input_tokens=1800)
+    if "summary_last_message_count" not in st.session_state:
+        st.session_state.summary_last_message_count = 0
+
+    mem_store = get_memory_store()
+    mem_store.upsert_session(
+        session_id=st.session_state.session_id,
+        user_age=user_age,
+        age_tier=age_tier,
+    )
+    retrieval_manager = RetrievalManager(mem_store)
+    prompt_builder = PromptBuilder(MEDICAL_PREFIX.strip())
+    context_manager: ContextManager = st.session_state.context_manager
+    summarizer: ConversationSummarizer = st.session_state.summarizer
+    budgeter: TokenBudgeter = st.session_state.token_budgeter
 
     # ── Sidebar ───────────────────────────────────────────────────────────────
     with st.sidebar:
@@ -2598,6 +2651,21 @@ def main() -> None:
                 st.session_state.conversation_history.append(
                     {"role": "assistant", "text": display_response}
                 )
+                turn_index = len(st.session_state.conversation_history)
+                mem_store.append_message(st.session_state.session_id, "user", query, turn_index - 1)
+                mem_store.append_message(
+                    st.session_state.session_id, "assistant", display_response, turn_index
+                )
+                mem_store.log_metric(
+                    session_id=st.session_state.session_id,
+                    tokens_in=max(1, len(query) // 4),
+                    tokens_out=max(1, len(display_response) // 4),
+                    latency_ms=0,
+                    summary_used=False,
+                    rag_docs_used=0,
+                    trimmed_context=False,
+                    cache_hit=True,
+                )
                 st.session_state.pipeline_result = {
                     "question": query,
                     "response": display_response,
@@ -2673,33 +2741,69 @@ def main() -> None:
         # Called here (on first question) NOT at app startup.
         # 
         progress.progress(15, text=" Step 2 — Loading knowledge base…")
-        rag = get_rag_layer()
+        rag: Optional[RAGKnowledgeLayer] = None
+        try:
+            rag = get_rag_layer()
+        except Exception as e:
+            rag = None
+            log_pipeline_error(f"RAG load error; continuing without retrieval: {e}")
 
         # Cache RAG status in session_state so sidebar can show it
-        st.session_state.rag_is_ready = rag.is_ready
-        st.session_state.rag_error = rag.error_message or ""
+        if rag is None:
+            st.session_state.rag_is_ready = False
+            st.session_state.rag_error = "RAG load error"
+        else:
+            st.session_state.rag_is_ready = rag.is_ready
+            st.session_state.rag_error = rag.error_message or ""
 
         fast_mode = is_simple_formatting_query(query)
         rag_matches: List[Dict] = []
         rag_context = ""
-        conversation_context = build_recent_conversation_context(
-            st.session_state.conversation_history
+        persisted_history = mem_store.get_messages(st.session_state.session_id, limit=200)
+        live_history = st.session_state.conversation_history or []
+        combined_history = persisted_history if persisted_history else live_history
+        existing_summary = mem_store.get_summary(st.session_state.session_id)
+        existing_memory = mem_store.get_user_memory(st.session_state.session_id)
+        if not existing_memory:
+            existing_memory = {
+                "age": user_age,
+                "quit_progress": "",
+                "cigarettes_per_day": "",
+                "quit_date": "",
+                "relapse_count": 0,
+                "tone_preference": "supportive",
+            }
+            mem_store.upsert_user_memory(st.session_state.session_id, existing_memory)
+
+        ctx = context_manager.build(
+            history=combined_history,
+            summary=existing_summary,
+            memory=existing_memory,
+            query=query,
         )
-        use_conversation_context = bool(conversation_context) and is_follow_up_query(query)
+        conversation_context = ContextManager.recent_turns_text(ctx.recent_turns)
+        use_conversation_context = bool(conversation_context) and bool(ctx.linked_followup)
         retrieval_query = query
         if use_conversation_context and len(query.split()) <= 12:
             retrieval_query = (
                 f"Recent conversation:\n{conversation_context}\n\n"
                 f"Follow-up question: {query}"
             )
-        if rag.is_ready:
+        if rag is not None and rag.is_ready:
             progress.progress(22, text=" Step 2 — Searching knowledge base…")
             retrieval_top_k = 3 if fast_mode else 5
-            rag_matches = rag.search(
-                retrieval_query,
-                top_k=retrieval_top_k,
-                age_category=age_category,
-            )
+            rcache_key = retrieval_manager.make_cache_key(age_category, retrieval_query)
+            cached_docs = mem_store.get_retrieval_cache(rcache_key)
+            if cached_docs is not None:
+                rag_matches = cached_docs
+            else:
+                raw_matches = rag.search(
+                    retrieval_query,
+                    top_k=max(8, retrieval_top_k),
+                    age_category=age_category,
+                )
+                rag_matches = retrieval_manager.rerank_dedupe(retrieval_query, raw_matches, keep=5)
+                mem_store.upsert_retrieval_cache(rcache_key, rag_matches)
             rag_context = rag.build_rag_context(rag_matches)
 
         # 
@@ -2737,12 +2841,49 @@ def main() -> None:
         # Speed Fix 4: streaming display via st.empty() placeholder
         # 
         progress.progress(35, text=f"💬 Step 5 — Generating response ({MODEL})…")
-        evidence_block = build_rag_evidence_block(rag_matches, max_items=5)
+        evidence_block = retrieval_manager.evidence_block(rag_matches, max_items=5)
+        safety_rules = (
+            "No tobacco acquisition instructions for minors.\n"
+            "Do not provide unsafe medical claims.\n"
+            "No citations dump or raw retrieval fragments."
+        )
+        sections = {
+            "system_prompt": MEDICAL_PREFIX.strip(),
+            "safety_rules": safety_rules,
+            "user_query": query,
+            "recent_turns": conversation_context if use_conversation_context else "",
+            "summary": ctx.summary_text,
+            "memory": ctx.memory_text,
+            "rag_evidence": evidence_block or "No relevant evidence retrieved.",
+            "followup_link": ctx.linked_followup,
+        }
+        budget = budgeter.fit(
+            sections,
+            priorities=[
+                "system_prompt",
+                "safety_rules",
+                "user_query",
+                "recent_turns",
+                "summary",
+                "memory",
+                "rag_evidence",
+                "followup_link",
+            ],
+        )
+        messages = prompt_builder.build_messages(
+            safety_rules=budget.sections["safety_rules"],
+            user_query=budget.sections["user_query"],
+            recent_turns_text=budget.sections["recent_turns"],
+            summary_text=budget.sections["summary"],
+            memory_text=budget.sections["memory"],
+            rag_evidence=budget.sections["rag_evidence"],
+            followup_link=budget.sections["followup_link"],
+        )
         system_prompt = build_shs_structured_prompt(
             query=query,
-            evidence_block=evidence_block or "No relevant evidence retrieved.",
+            evidence_block=budget.sections["rag_evidence"],
             age_tier=age_tier,
-            conversation_context=conversation_context if use_conversation_context else "",
+            conversation_context=budget.sections["recent_turns"],
         )
         regen_prompt_with_context = (
             f"{system_prompt}\n\n"
@@ -2761,6 +2902,7 @@ def main() -> None:
             system_prompt, model=MODEL, temperature=temp,
             stream_placeholder=stream_placeholder,
             num_predict=response_token_budget,
+            messages=messages,
         )
         stream_placeholder.empty()  # Clear streaming cursor; final shown below
 
@@ -2999,6 +3141,31 @@ def main() -> None:
         st.session_state.conversation_history.append({"role": "user", "text": query})
         st.session_state.conversation_history.append(
             {"role": "assistant", "text": current_response}
+        )
+        turn_index = len(st.session_state.conversation_history)
+        mem_store.append_message(st.session_state.session_id, "user", query, turn_index - 1)
+        mem_store.append_message(
+            st.session_state.session_id, "assistant", current_response, turn_index
+        )
+        history_for_summary = mem_store.get_messages(st.session_state.session_id, limit=250)
+        should_refresh_summary = summarizer.should_refresh(
+            total_messages=len(history_for_summary),
+            last_summary_at=st.session_state.summary_last_message_count,
+            overflow=budget.trimmed_context,
+        )
+        if should_refresh_summary:
+            updated_summary = summarizer.update(existing_summary, history_for_summary)
+            mem_store.upsert_summary(st.session_state.session_id, updated_summary)
+            st.session_state.summary_last_message_count = len(history_for_summary)
+        mem_store.log_metric(
+            session_id=st.session_state.session_id,
+            tokens_in=budget.tokens_in,
+            tokens_out=max(1, len(current_response) // 4),
+            latency_ms=0,
+            summary_used=bool(ctx.summary_text and ctx.summary_text != "{}"),
+            rag_docs_used=len(rag_matches),
+            trimmed_context=budget.trimmed_context,
+            cache_hit=False,
         )
 
         st.session_state.pipeline_result = {
