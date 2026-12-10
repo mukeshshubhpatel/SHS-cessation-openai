@@ -1,5 +1,13 @@
 # SHS Cessation Chatbot — Personalized LLM Support for Smoke-Free Families
 
+## Summary
+
+**The problem:** Secondhand smoke harms millions of U.S. children, but most quit-smoking chatbots talk only about the smoker's own health. None focus on what parents can do to protect their kids.
+
+**What this project does:** A web chatbot for parents that answers questions about quitting and keeping a smoke-free home and car. It searches a curated evidence base (CDC, pediatric sources, research) before answering, and tailors advice to the family's situation and the child's health. It remembers the conversation and keeps answers grounded and low-temperature to avoid made-up medical claims.
+
+**Built with:** React + Vite (TypeScript), FastAPI, OpenAI, Pinecone RAG, SQLite conversation memory. Deployed on Azure App Service.
+
 An LLM chatbot with retrieval-augmented generation (RAG) that helps **parents quit smoking and
 protect their children from secondhand smoke (SHS)**. Answers are grounded in a curated evidence
 base (CDC, Mayo Clinic, HealthyChildren.org, and peer-reviewed SHS research) retrieved from a
