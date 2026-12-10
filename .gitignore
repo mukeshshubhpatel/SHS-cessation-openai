@@ -15,3 +15,7 @@ backend/logs/*.csv
 .env
 node_modules/
 dist/
+
+# Local run logs
+run-logs/
+backend/logs/

@@ -1,4 +1,34 @@
-# SHS Cessation OpenAI
+# SHS Cessation Chatbot — Personalized LLM Support for Smoke-Free Families
+
+An LLM chatbot with retrieval-augmented generation (RAG) that helps **parents quit smoking and
+protect their children from secondhand smoke (SHS)**. Answers are grounded in a curated evidence
+base (CDC, Mayo Clinic, HealthyChildren.org, and peer-reviewed SHS research) retrieved from a
+Pinecone vector index, then tailored to the parent's situation and their child's health concerns.
+
+- **React + Vite** chat client with streaming replies, saved conversation history and suggested prompts
+- **FastAPI** backend with conversation memory, context and token-budget management, and conversation summarisation
+- **Pinecone RAG** over a curated SHS knowledge base, built by
+  [shs-knowledge-base-ingestion](https://github.com/mukeshshubhpatel/shs-knowledge-base-ingestion)
+- **OpenAI** for generation, at temperature 0.1 to reduce hallucination on medical content
+- Reviewed by an interdisciplinary team (health informatics, pediatrics, health psychology, tobacco intervention)
+
+> Paper: *Personalizing LLM Chatbot Responses for Parental Smoking Cessation and Reduced Child
+> Secondhand Smoke Exposure* (manuscript).
+>
+> ⚠️ Educational support tool, not medical advice.
+
+## Architecture
+
+```
+frontend/ (React/Vite) ──► backend/api_server.py (FastAPI)
+                              ├─ core/context_manager.py, memory_store.py   (session memory, SQLite)
+                              ├─ core/conversation_summarizer.py, token_budget.py
+                              ├─ core/pinecone_rag.py, retrieval_manager.py  (evidence retrieval)
+                              ├─ core/prompt_builder.py, system_prompt.py    (personalised prompts)
+                              └─ core/llm_client.py                          (OpenAI)
+```
+
+## Repository layout
 
 The repository is now separated by responsibility so frontend, backend, and older experiments are no longer mixed together.
 
@@ -74,4 +104,14 @@ The current repo structure and commands were validated on May 2, 2026 with:
 ## Notes
 
 - `backend/.env` is used for backend runtime configuration, including `OPENAI_API_KEY`.
+- Pinecone RAG is supported in `backend/api_server.py` when these env vars are present:
+  - `PINECONE_API_KEY`
+  - `PINECONE_INDEX_HOST` or `PINECONE_INDEX_NAME`
+  - optional `PINECONE_NAMESPACE`
+  - optional `PINECONE_SEARCH_MODE=text` or `vector`
 - `legacy/` is kept for reference. It was syntax-checked, but it is not part of the main FE/BE runtime path.
+
+## Author
+
+**Mukesh Kumar Patel** — [Portfolio](https://mukeshshubhpatel.github.io/Website/) ·
+[LinkedIn](https://www.linkedin.com/in/mukesh-patel-413765154/)

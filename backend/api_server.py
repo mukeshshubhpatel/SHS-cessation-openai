@@ -17,6 +17,7 @@ from core.prompt_builder import PromptBuilder
 from core.system_prompt import MEDICAL_PREFIX
 from core.token_budget import TokenBudgeter
 from core.retrieval_manager import RetrievalManager
+from core.pinecone_rag import PineconeRAG
 from core.conversation_summarizer import ConversationSummarizer
 from core.memory_store import MemoryStore
 
@@ -51,6 +52,13 @@ summarizer = ConversationSummarizer()
 budgeter = TokenBudgeter(max_input_tokens=1800)
 retrieval_manager = RetrievalManager(store)
 prompt_builder = PromptBuilder(MEDICAL_PREFIX)
+pinecone_rag = PineconeRAG(
+    api_key=os.getenv("PINECONE_API_KEY", ""),
+    index_host=os.getenv("PINECONE_INDEX_HOST", ""),
+    index_name=os.getenv("PINECONE_INDEX_NAME", ""),
+    namespace=os.getenv("PINECONE_NAMESPACE", ""),
+    search_mode=os.getenv("PINECONE_SEARCH_MODE", "text"),
+)
 
 app = FastAPI(title="SHS Chat API", version="1.0.0")
 app.add_middleware(
@@ -77,9 +85,34 @@ def _is_shs_related(query: str) -> bool:
 
 def _fallback_evidence(query: str) -> str:
     return (
-        "No verified retrieval snippets were available. Use established CDC/NHS/WHO facts only, "
+        "No Pinecone retrieval snippets were available. Use established CDC/NHS/WHO facts only, "
         "avoid speculation, and provide practical actions for reducing SHS exposure."
     )
+
+
+def _response_directive(query: str) -> str:
+    q = (query or "").lower()
+    directives = []
+    if any(term in q for term in ["1000 words", "1000-word", "1,000 words", "long answer", "detailed"]):
+        directives.append(
+            "Write a detailed answer of roughly 800 to 1000 words unless the safety policy requires brevity."
+        )
+    if any(term in q for term in ["paragraph", "paragraphs", "essay"]):
+        directives.append("Use paragraph form instead of bullet points.")
+    if any(term in q for term in ["bullet", "bullets", "list"]):
+        directives.append("Use a short list only if it improves clarity.")
+    if any(term in q for term in ["repeat", "repeated", "same response"]):
+        directives.append("Avoid repeating phrases and vary sentence openings.")
+    return "\n".join(directives) or "Answer naturally while following the user's requested format and length."
+
+
+def _max_tokens_for_query(query: str) -> int:
+    q = (query or "").lower()
+    detailed = any(term in q for term in ["1000 words", "1000-word", "1,000 words", "long answer", "detailed", "essay"])
+    paragraph = any(term in q for term in ["paragraph", "paragraphs"])
+    if detailed or paragraph or len(q.split()) > 18:
+        return 1200
+    return 520
 
 
 def _looks_incomplete(text: str) -> bool:
@@ -121,27 +154,35 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
     yield _sse("status", {"step": "context", "message": "Building context"})
 
     rag_docs: List[Dict] = []
+    cache_hit = False
     if _is_shs_related(query):
         cache_key = retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", query)
         cached = store.get_retrieval_cache(cache_key)
         if cached is not None:
             rag_docs = cached
+            cache_hit = True
         else:
-            # Lightweight lexical fallback retrieval from prior assistant facts.
-            scored = []
-            q_terms = set(re.findall(r"\w+", query.lower()))
-            for m in history[-30:]:
-                if m.get("role") != "assistant":
-                    continue
-                txt = (m.get("text") or "").strip()
-                if not txt:
-                    continue
-                terms = set(re.findall(r"\w+", txt.lower()))
-                inter = len(q_terms & terms)
-                if inter > 0:
-                    scored.append({"text": txt, "score": inter / max(1, len(q_terms)), "source": "Session"})
-            rag_docs = retrieval_manager.rerank_dedupe(query, scored, keep=5)
-            store.upsert_retrieval_cache(cache_key, rag_docs)
+            pinecone_docs = pinecone_rag.search(query, "adult" if age_tier == 3 else "teen", top_k=8)
+            if pinecone_docs:
+                rag_docs = retrieval_manager.rerank_dedupe(query, pinecone_docs, keep=5)
+                store.upsert_retrieval_cache(cache_key, rag_docs)
+            else:
+                # Lightweight lexical fallback retrieval from prior assistant facts.
+                scored = []
+                q_terms = set(re.findall(r"\w+", query.lower()))
+                for m in history[-30:]:
+                    if m.get("role") != "assistant":
+                        continue
+                    txt = (m.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    terms = set(re.findall(r"\w+", txt.lower()))
+                    inter = len(q_terms & terms)
+                    if inter > 0:
+                        scored.append({"text": txt, "score": inter / max(1, len(q_terms)), "source": "Session"})
+                rag_docs = retrieval_manager.rerank_dedupe(query, scored, keep=5)
+                if rag_docs:
+                    store.upsert_retrieval_cache(cache_key, rag_docs)
 
     evidence = retrieval_manager.evidence_block(rag_docs, max_items=5) or _fallback_evidence(query)
 
@@ -166,6 +207,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
     messages = prompt_builder.build_messages(
         safety_rules=budget.sections["safety_rules"],
         user_query=budget.sections["user_query"],
+        response_directive=_response_directive(query),
         recent_turns_text=budget.sections["recent_turns"],
         summary_text=budget.sections["summary"],
         memory_text=budget.sections["memory"],
@@ -178,7 +220,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
         model=MODEL,
         messages=messages,
         temperature=0.1,
-        max_tokens=420,
+        max_tokens=_max_tokens_for_query(query),
         stream=True,
         timeout=120,
     )
@@ -208,7 +250,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
             model=MODEL,
             messages=completion_messages,
             temperature=0.1,
-            max_tokens=120,
+            max_tokens=220 if _max_tokens_for_query(query) > 520 else 120,
             timeout=60,
         )
         extra = (completion_rsp.choices[0].message.content or "").strip() if completion_rsp.choices else ""
@@ -229,7 +271,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
         summary_used=bool(ctx.summary_text and ctx.summary_text != "{}"),
         rag_docs_used=len(rag_docs),
         trimmed_context=budget.trimmed_context,
-        cache_hit=False,
+        cache_hit=cache_hit,
     )
     yield _sse(
         "done",
