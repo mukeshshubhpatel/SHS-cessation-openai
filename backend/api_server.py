@@ -63,7 +63,8 @@ pinecone_rag = PineconeRAG(
 app = FastAPI(title="SHS Chat API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # Comma-separated list, e.g. "https://shs-cessation-openai.onrender.com". Empty = allow all.
+    allow_origins=[o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()] or ["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

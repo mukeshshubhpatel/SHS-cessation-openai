@@ -1,0 +1,26 @@
+# Render Blueprint for the SHS chat backend (FastAPI).
+# The existing static site (shs-cessation-openai.onrender.com) keeps serving the React frontend;
+# set its VITE_API_BASE environment variable to this service's URL and redeploy it.
+services:
+  - type: web
+    name: shs-cessation-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: cd backend && uvicorn api_server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: ALLOWED_ORIGINS
+        value: https://shs-cessation-openai.onrender.com
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX_HOST
+        sync: false
+      - key: PINECONE_INDEX_NAME
+        sync: false
+      - key: PINECONE_NAMESPACE
+        sync: false

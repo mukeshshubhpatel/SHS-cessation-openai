@@ -29,7 +29,8 @@ type StreamState = {
   age: number;
 };
 
-const API_BASE = "http://localhost:8000";
+// Backend address. Set VITE_API_BASE at build time (e.g. on Render); falls back to the local API.
+const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
 const AGE_STORAGE_KEY = "shs_user_age";
 const CHAT_SESSIONS_KEY = "shs_chat_sessions";
 const ACTIVE_SESSION_KEY = "shs_active_session";

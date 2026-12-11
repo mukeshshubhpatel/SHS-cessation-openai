@@ -123,3 +123,23 @@ The current repo structure and commands were validated on May 2, 2026 with:
 
 **Mukesh Kumar Patel** — [Portfolio](https://mukeshshubhpatel.github.io/Website/) ·
 [LinkedIn](https://www.linkedin.com/in/mukesh-patel-413765154/)
+
+## Deploying on Render
+
+The app runs as two Render services:
+
+| Service | Type | What it serves |
+| --- | --- | --- |
+| `shs-cessation-openai` (https://shs-cessation-openai.onrender.com) | Static Site | The React frontend (`frontend/`, build `npm install && npm run build`, publish `dist`) |
+| `shs-cessation-api` | Web Service | The FastAPI backend, defined in `render.yaml` |
+
+1. **Create the backend:** in Render choose **New > Blueprint**, pick this repo, and Render reads
+   `render.yaml`. Enter `OPENAI_API_KEY` and the Pinecone values when asked. Never commit keys.
+2. **Point the frontend at it:** on the static site, add the environment variable
+   `VITE_API_BASE=https://<backend-name>.onrender.com` (no trailing slash), then
+   **Manual Deploy > Clear build cache & deploy**. Vite bakes the value in at build time.
+3. **Check:** `https://<backend-name>.onrender.com/health` should return `{"ok": true, ...}`.
+
+`ALLOWED_ORIGINS` (comma-separated) limits which sites may call the API; leave it empty to allow all.
+Without `VITE_API_BASE` the frontend calls `http://localhost:8000`, which is right for local work
+but fails for visitors. The free plan sleeps after inactivity, so the first reply can take ~50 s.
