@@ -11,6 +11,7 @@ class PromptBuilder:
         self,
         safety_rules: str,
         user_query: str,
+        response_directive: str,
         recent_turns_text: str,
         summary_text: str,
         memory_text: str,
@@ -26,6 +27,7 @@ class PromptBuilder:
         )
         user_payload = (
             f"User query:\n{user_query}\n\n"
+            f"Response directive:\n{response_directive or '(none)'}\n\n"
             f"Recent turns:\n{recent_turns_text or '(none)'}\n\n"
             f"Rolling summary JSON:\n{summary_text or '{}'}\n\n"
             f"User memory JSON:\n{memory_text or '{}'}\n\n"

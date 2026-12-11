@@ -1683,10 +1683,7 @@ class RAGKnowledgeLayer:
     medical content.
     """
 
-    PINECONE_API_KEY = os.environ.get(
-        "PINECONE_API_KEY",
-        "REDACTED_PINECONE_KEY",
-    )
+    PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY", "")
     INDEX_NAME = "chatbot"
     MODEL_NAME = "BAAI/bge-large-en-v1.5"
 

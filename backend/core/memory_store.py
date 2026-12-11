@@ -17,6 +17,7 @@ class MemoryStore:
     """Local SQLite store for session memory, summaries, and telemetry."""
 
     def __init__(self, db_path: Path):
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db_path = str(db_path)
         self._lock = threading.Lock()
         self._init_schema()
