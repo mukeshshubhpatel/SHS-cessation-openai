@@ -121,7 +121,7 @@ class PineconeRAG:
         if not clean:
             return []
 
-        fields = ["text", "chunk_text", "source", "verified_source", "document_name", "topic", "age_relevance"]
+        fields = ["text", "chunk_text", "source", "verified_source", "document_name", "topic", "age_relevance", "origin"]
 
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
@@ -174,6 +174,7 @@ class PineconeRAG:
                 "source": _get(f, "source") or _get(f, "verified_source") or _get(f, "document_name") or "",
                 "verified_source": _get(f, "verified_source") or "",
                 "document_name": _get(f, "document_name") or "",
+                "origin": _get(f, "origin") or "",
                 "topic": _get(f, "topic", ""),
                 "age_relevance": age_relevance,
                 "text": text,

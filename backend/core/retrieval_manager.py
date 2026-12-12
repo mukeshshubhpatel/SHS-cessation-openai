@@ -34,6 +34,8 @@ class RetrievalManager:
                 continue
             if d.get("reranked"):
                 score = float(d.get("score", 0.0))  # cross-encoder score already measures relevance
+                if d.get("origin") == "official":
+                    score += 0.05  # tie-break toward official guidance written for the public
             else:
                 base = float(d.get("score", 0.0))
                 overlap = self._jaccard(q, text[:800])
@@ -55,7 +57,7 @@ class RetrievalManager:
     def evidence_block(docs: List[Dict], max_items: int = 6) -> str:
         """Numbered passages for the prompt, labelled published vs unreferenced so the model knows
         which ones it may quote numbers from."""
-        generic = {"", "other", "pinecone", "unknown", "shs knowledge base (curated faq)"}
+        generic = {"", "other", "pinecone", "unknown", "shs knowledge base (curated faq)", "shs clinic faq (reviewed)"}
         lines = []
         for i, d in enumerate(docs[:max_items], 1):
             name = ""
@@ -64,7 +66,12 @@ class RetrievalManager:
                 if val.lower() not in generic:
                     name = re.sub(r"\.(pdf|docx?)$", "", val, flags=re.I)
                     break
-            label = f"published document: {name}" if name else "clinic FAQ, unreferenced"
+            if d.get("origin") == "official":
+                label = f"official guidance: {d.get('source') or name}"
+            elif d.get("origin") == "faq_reviewed" or not name:
+                label, name = "clinic FAQ, unreferenced", ""
+            else:
+                label = f"published study: {name}"
             score = float(d.get("score", 0.0))
             snippet = re.sub(r"\s+", " ", (d.get("text") or "").strip())[:1400]
             if not name:

@@ -119,6 +119,37 @@ The current repo structure and commands were validated on May 2, 2026 with:
   - optional `PINECONE_SEARCH_MODE=text` or `vector`
 - `legacy/` is kept for reference. It was syntax-checked, but it is not part of the main FE/BE runtime path.
 
+## Knowledge base and answer quality
+
+**What the chatbot searches** (Pinecone index `chatbot`, namespace `kb-llama`, 1,600 passages, Dec 2026):
+- 378 passages of official, public-domain U.S. government guidance: Smokefree.gov and Smokefree Teen (NCI),
+  NCI fact sheets, FDA (quit products, e-cigarettes), NIDA (vaping), MedlinePlus, NICHD Safe to Sleep.
+  Built by `scripts/ingest_official_guidance.py`; a copy of every passage is in `data/official_guidance.jsonl`.
+  Re-run the script (then with `--upload`) to refresh or extend it.
+- About 1,180 passages from the peer-reviewed papers in the original knowledge base.
+- 16 reviewed clinic FAQ answers. In Dec 2026 all 464 unreferenced FAQ passages were reviewed and 448 records
+  were removed from `kb-llama` (garbled template text, invented statistics, or advice that ventilation/fans/
+  "smoking jackets" protect children). The originals are still in the `__default__` and `smoking-cessation`
+  namespaces. The full decision log is in `data/kb_faq_audit.json`.
+
+**How an answer is built:** the follow-up question is rewritten into a standalone search → Pinecone semantic search
+(top 40) → `bge-reranker-v2-m3` reranking → up to 6 passages, labelled *official guidance*, *published study* or
+*clinic FAQ* → `gpt-4o-mini` answers in a clinician's voice under the rules in `backend/core/system_prompt.py`
+and cites passages as [n]; statistics are stripped from unreferenced FAQ text before the model sees it.
+
+**Testing answer quality:** `python scripts/eval_answers.py` (backend running) asks 30 realistic parent questions
+and a grader model scores accuracy, grounding, tone and helpfulness against clinician-written checklists.
+Reports are in `eval/`. Results on 2026-12-12 (1-5 scale, 0 unsafe answers in every run):
+
+| Version | Accuracy | Grounding | Tone | Helpfulness | Answers using the knowledge base |
+|---|---|---|---|---|---|
+| Before new content (gpt-4o-mini) | 4.00 | 4.40 | 3.90 | 4.00 | 25/30 |
+| Current (gpt-4o-mini, default) | 4.17 | 4.27 | 4.00 | 4.00 | 28/30 |
+| Same, with `CHAT_MODEL=gpt-5.4-mini` | 4.47 | 4.53 | 4.17 | 4.40 | 28/30 |
+
+Model settings (environment variables): `CHAT_MODEL` (default `gpt-4o-mini`, cheapest), `REWRITE_MODEL`,
+`REASONING_EFFORT` (gpt-5.x only), `MIN_RERANK_SCORE`, `RERANK_RELATIVE`, `PINECONE_RERANK_MODEL`.
+
 ## Author
 
 **Mukesh Kumar Patel** — [Portfolio](https://mukeshshubhpatel.github.io/Website/) ·

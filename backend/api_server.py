@@ -66,8 +66,10 @@ pinecone_rag = PineconeRAG(
 
 # Pinecone matches below this similarity are treated as "not relevant" (llama-text-embed-v2 cosine).
 MIN_RAG_SCORE = float(os.getenv("MIN_RAG_SCORE", "0.2"))
-# Passages the reranker scores below this (0-1 scale) are off-topic and dropped.
-MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.08"))
+# Reranker scores are relative: conversational questions score low even for good matches. Keep passages
+# scoring at least RERANK_RELATIVE x the best match, and never below the absolute floor.
+MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.015"))
+RERANK_RELATIVE = float(os.getenv("RERANK_RELATIVE", "0.3"))
 
 app = FastAPI(title="SHS Chat API", version="1.0.0")
 app.add_middleware(
@@ -133,7 +135,14 @@ def _source_name(d: Dict) -> str:
         val = re.sub(r"\.(pdf|docx?)$", "", str(d.get(key) or "").strip(), flags=re.I)
         if val.lower() not in _GENERIC_SOURCES:
             return val
-    return "SHS clinic FAQ"
+    return "SHS clinic FAQ (reviewed)"
+
+
+def _source_label(d: Dict) -> str:
+    """Footer label; official pages become clickable links."""
+    name = _source_name(d)
+    url = str(d.get("verified_source") or "")
+    return f"[{name}]({url})" if d.get("origin") == "official" and url.startswith("http") else name
 
 
 def _sources_footer(docs: List[Dict], answer: str = "") -> str:
@@ -145,7 +154,7 @@ def _sources_footer(docs: List[Dict], answer: str = "") -> str:
             continue
         if not cited and float(d.get("score", 0.0)) < 0.3:  # no markers: list only clearly relevant passages
             continue
-        groups.setdefault(_source_name(d), []).append(i)
+        groups.setdefault(_source_label(d), []).append(i)
     lines = ["".join(f"[{n}]" for n in nums) + f" {name}" for name, nums in groups.items()]
     return ("\n\n**Sources**\n" + "\n".join(lines)) if lines else ""
 
@@ -170,6 +179,10 @@ def _tidy_answer(text: str) -> str:
     t = (text or "").translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
     t = _FILLER_START.sub("", t, count=1)
+    # The model sometimes echoes the prompt's own wording ("A concrete next step you can take is to call...").
+    t = re.sub(r"\b(?:a|one|as a|your) (?:concrete |good |simple )?next step(?: you can take)?(?: is| would be)?(?: to)?[:,]?\s+",
+               "", t, flags=re.I)
+    t = re.sub(r"(^|[.!?]\s+|\n)([a-z])", lambda m: m.group(1) + m.group(2).upper(), t)
     for _ in range(2):
         t = _FILLER_END.sub("", t).rstrip()
     return t[:1].upper() + t[1:] if t else t
@@ -310,16 +323,18 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     rag_docs: List[Dict] = []
     cache_hit = False
     search_query = _standalone_query(query, history)
-    cache_key = "v2:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
+    cache_key = "v4:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
     cached = store.get_retrieval_cache(cache_key)
     if cached is not None:
         rag_docs = cached
         cache_hit = True
     else:
         found = pinecone_rag.search(search_query, "adult" if age_tier == 3 else "teen", top_k=10)
+        top = max((float(d.get("score", 0.0)) for d in found), default=0.0)
         found = [
             d for d in found
-            if float(d.get("score", 0.0)) >= (MIN_RERANK_SCORE if d.get("reranked") else MIN_RAG_SCORE)
+            if float(d.get("score", 0.0)) >= (
+                max(MIN_RERANK_SCORE, RERANK_RELATIVE * top) if d.get("reranked") else MIN_RAG_SCORE)
         ]
         rag_docs = retrieval_manager.rerank_dedupe(search_query, found, keep=6)
         if rag_docs:
