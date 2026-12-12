@@ -154,7 +154,7 @@ def _citable(d: Dict) -> bool:
 
 def _strip_uncitable_markers(text: str, docs: List[Dict]) -> str:
     """Remove [n] markers that point at passages we don't list as sources."""
-    bad = {i for i, d in enumerate(docs[:6], 1) if not _citable(d)}
+    bad = {i for i, d in enumerate(docs, 1) if not _citable(d)}
     if not bad:
         return text
     text = re.sub(r"\[(\d+)\]", lambda m: "" if int(m.group(1)) in bad else m.group(0), text)
@@ -165,7 +165,7 @@ def _sources_footer(docs: List[Dict], answer: str = "") -> str:
     """Source list for the [n] markers the answer actually used (same numbering as the evidence block)."""
     cited = {int(n) for n in re.findall(r"\[(\d+)\]", answer or "")}
     groups: Dict[str, List[int]] = {}
-    for i, d in enumerate(docs[:6], 1):
+    for i, d in enumerate(docs, 1):
         if not _citable(d) or (cited and i not in cited):
             continue
         if not cited and float(d.get("score", 0.0)) < 0.3:  # no markers: list only clearly relevant passages
@@ -183,7 +183,9 @@ def _fallback_evidence(query: str) -> str:
 
 
 _FILLER_START = re.compile(
-    r"^(great question|good question|certainly|absolutely|of course|sure thing|i understand( your concern)?|"
+    r"^(i'?m (unable|not able) to (provide|write|give)[^.!?\n]*[.!?]\s*(however,?[^.!?\n]*[.!?]\s*)?|"
+    r"i can(no|')t (provide|write|give)[^.!?\n]*(length|long|words)[^.!?\n]*[.!?]\s*(however,?[^.!?\n]*[.!?]\s*)?|"
+    r"here'?s an? (structured |comprehensive |detailed )?(guide|overview)[^.!?\n]*[.!?:]\s*|great question|good question|certainly|absolutely|of course|sure thing|i understand( your concern)?|"
     r"i'm glad you asked|thanks for asking|that's a (great|good|really good) question)[^.!?\n]*[.!?]\s*", re.I)
 _FILLER_END = re.compile(
     r"\s*(i hope (this|that) helps|feel free to|let me know if|if you have any (other|more) questions|"
@@ -194,7 +196,8 @@ def _tidy_answer(text: str) -> str:
     """Strip stock chatbot openers/closers that slip through the prompt."""
     t = (text or "").translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
-    t = _FILLER_START.sub("", t, count=1)
+    for _ in range(2):
+        t = _FILLER_START.sub("", t, count=1).lstrip()
     # The model sometimes echoes the prompt's own wording ("A concrete next step you can take is to call...").
     t = re.sub(r"\b(?:a|one|as a|your) (?:concrete |good |simple )?next step(?: you can take)?(?: is| would be)?(?: to)?[:,]?\s+",
                "", t, flags=re.I)
@@ -242,13 +245,81 @@ def _standalone_query(query: str, history: List[Dict]) -> str:
         return query
 
 
-def _response_directive(query: str) -> str:
+_WORDS = re.compile(r"(\d{1,2}[,.]\d{3}|\d{2,5})\s*(?:-|\s)?\s*words?\b", re.I)
+_LONG_TERMS = ("detailed", "in detail", "in depth", "in-depth", "comprehensive", "long answer", "thorough",
+               "everything about", "essay", "report", "full guide", "complete guide")
+_LENGTH_REQUEST = re.compile(
+    r"\b(?:in|of|with|using)?\s*(?:at ?least|about|around|approximately|minimum(?: of)?|max(?:imum)?(?: of)?|over|"
+    r"more than)?\s*(?:\d{1,2}[,.]\d{3}|\d{2,5})\s*(?:-|\s)?\s*words?\b|\b(?:very |more )?(?:detailed|in[- ]depth|"
+    r"comprehensive|thorough|long)\b", re.I)
+
+
+def _requested_words(query: str) -> int:
+    """Word count the parent asked for (0 = normal-length answer)."""
+    m = _WORDS.search(query or "")
+    if m:
+        return max(0, min(5000, int(re.sub(r"[,.]", "", m.group(1)))))
+    q = (query or "").lower()
+    return 1000 if any(term in q for term in _LONG_TERMS) else 0
+
+
+def _search_text(query: str) -> str:
+    """Drop length instructions ("in at least 3000 words", "detailed") so they don't steer retrieval."""
+    s = re.sub(r"\s+", " ", _LENGTH_REQUEST.sub(" ", query or "")).strip(" ,.?!")
+    s = re.sub(r"^(?:can|could|would) you (?:please )?(?:provide|give|write|explain)(?: me)?(?: the| some)?(?: information)?\s*",
+               "", s, flags=re.I).strip(" ,.?!")
+    return s if len(s.split()) >= 3 else ""
+
+
+def _plan_outline(topic: str, convo: str, words: int) -> List[str]:
+    """Plan the sections of a long answer so it stays focused instead of padding to the word count."""
+    n = max(4, min(10, words // 350))
+    try:
+        rsp = openai_client.chat.completions.create(
+            model=REWRITE_MODEL,
+            response_format={"type": "json_object"},
+            temperature=0.2, max_tokens=400, timeout=20,
+            messages=[
+                {"role": "system", "content": (
+                    f"Plan a {words}-word guide for a parent, written by a pediatric nurse. Return JSON "
+                    f'{{"sections": [..]}} with exactly {n} section headings in a sensible order, each a short plain-'
+                    "language heading a parent would use (no 'Understanding ...', no 'Introduction' or 'Conclusion'). "
+                    "Every section must be about the parent's topic and be practical or clinically important for them. "
+                    "No sections on schools, policy, research trends, pets, nutrition or exercise unless the topic is "
+                    "about that.")},
+                {"role": "user", "content": f"Topic: {topic}\nRecent conversation:\n{convo or '(none)'}"},
+            ],
+        )
+        secs = json.loads(rsp.choices[0].message.content or "{}").get("sections") or []
+        secs = [re.sub(r"^#+\s*", "", str(s)).strip() for s in secs if str(s).strip()][:n]
+        return secs
+    except Exception as exc:  # noqa: BLE001
+        print(f"[api_server] outline failed: {type(exc).__name__}: {exc}")
+        return []
+
+
+def _response_directive(query: str, outline: Optional[List[str]] = None) -> str:
     q = (query or "").lower()
     directives = []
-    if any(term in q for term in ["1000 words", "1000-word", "1,000 words", "long answer", "detailed"]):
+    words = _requested_words(query)
+    if words >= 400:
         directives.append(
-            "Write a detailed answer of roughly 800 to 1000 words unless the safety policy requires brevity."
+            f"The parent asked for a long, detailed answer of at least {words} words, and you will write it. Start "
+            "directly with the content: no sentence about length, ability or what you are about to write. Write an "
+            "in-depth guide with short headings (## Heading), short paragraphs, and numbered steps only for things to do. "
+            "Stay on the parent's topic: if the question or RECENT CONVERSATION is about one subject (for example "
+            "thirdhand smoke, asthma, or quitting while pregnant), the whole guide goes deep on that subject (what it "
+            "is, how it affects children at different ages, what the evidence shows, myths, practical steps at home, "
+            "in the car and with caregivers, when to see a doctor, free help). Only if no topic is given, cover "
+            "secondhand smoke and children broadly. Keep every section practical for a parent; no sections on schools, "
+            "policy or the future of research. Do not write a conclusion section; it is added at the end if needed."
         )
+        if outline:
+            per = max(150, words // (len(outline) + 1))
+            directives.append(
+                "Write exactly these sections, in this order, each as a ## heading with about "
+                f"{per} words (### subheadings only if really needed), then end with '## Key points' (4-6 short lines):\n"
+                + "\n".join(f"{i}. {s}" for i, s in enumerate(outline, 1)))
     if any(term in q for term in ["paragraph", "paragraphs", "essay"]):
         directives.append("Use paragraph form instead of bullet points.")
     if any(term in q for term in ["bullet", "bullets", "list"]):
@@ -259,11 +330,12 @@ def _response_directive(query: str) -> str:
 
 
 def _max_tokens_for_query(query: str) -> int:
+    words = _requested_words(query)
+    if words:
+        return min(12000, int(words * 1.6) + 400)  # ~1.35 tokens per word plus headroom
     q = (query or "").lower()
-    detailed = any(term in q for term in ["1000 words", "1000-word", "1,000 words", "long answer", "detailed", "essay"])
-    paragraph = any(term in q for term in ["paragraph", "paragraphs"])
-    if detailed or paragraph or len(q.split()) > 18:
-        return 1600
+    if any(term in q for term in ["paragraph", "paragraphs"]) or len(q.split()) > 18:
+        return 1200
     return 700
 
 
@@ -338,26 +410,32 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
 
     rag_docs: List[Dict] = []
     cache_hit = False
-    search_query = _standalone_query(query, history)
-    cache_key = "v4:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
+    target_words = _requested_words(query)
+    long_answer = target_words >= 400
+    search_query = _search_text(_standalone_query(query, history)) or _search_text(query)
+    if not search_query:
+        # e.g. "give me 3000 words": use the topic of the last question, else the bot's core topic
+        last_user = next((m.get("text") for m in reversed(history) if m.get("role") == "user"), "")
+        search_query = _search_text(last_user) or "secondhand smoke health effects on children and how to protect them"
+    cache_key = f"v5:{int(long_answer)}:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
     cached = store.get_retrieval_cache(cache_key)
     if cached is not None:
         rag_docs = cached
         cache_hit = True
     else:
-        found = pinecone_rag.search(search_query, "adult" if age_tier == 3 else "teen", top_k=10)
+        found = pinecone_rag.search(search_query, "adult" if age_tier == 3 else "teen", top_k=16 if long_answer else 10)
         top = max((float(d.get("score", 0.0)) for d in found), default=0.0)
         found = [
             d for d in found
             if float(d.get("score", 0.0)) >= (
                 max(MIN_RERANK_SCORE, RERANK_RELATIVE * top) if d.get("reranked") else MIN_RAG_SCORE)
         ]
-        rag_docs = retrieval_manager.rerank_dedupe(search_query, found, keep=6)
+        rag_docs = retrieval_manager.rerank_dedupe(search_query, found, keep=12 if long_answer else 6)
         if rag_docs:
             store.upsert_retrieval_cache(cache_key, rag_docs)
     print(f"[api_server] q={query!r} search={search_query!r} docs={[round(float(d.get('score', 0)), 2) for d in rag_docs]}")
 
-    evidence = retrieval_manager.evidence_block(rag_docs, max_items=6) or _fallback_evidence(query)
+    evidence = retrieval_manager.evidence_block(rag_docs, max_items=len(rag_docs)) or _fallback_evidence(query)
 
     sections = {
         "system_prompt": MEDICAL_PREFIX,
@@ -369,7 +447,7 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
         "rag_evidence": evidence,
         "followup_link": ctx.linked_followup,
     }
-    budget = budgeter.fit(
+    budget = (TokenBudgeter(max_input_tokens=10000) if long_answer else budgeter).fit(
         sections,
         priorities=[
             "system_prompt", "safety_rules", "user_query", "rag_evidence",
@@ -377,10 +455,16 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
         ],
     )
 
+    outline: List[str] = []
+    if long_answer:
+        yield _sse("status", {"step": "planning", "message": "Planning a detailed answer"})
+        outline = _plan_outline(search_query, ContextManager.recent_turns_text(ctx.recent_turns)[-1500:], target_words)
+        print(f"[api_server] outline={outline}")
+
     messages = prompt_builder.build_messages(
         safety_rules=budget.sections["safety_rules"],
         user_query=budget.sections["user_query"],
-        response_directive=_response_directive(query),
+        response_directive=_response_directive(query, outline),
         recent_turns_text=budget.sections["recent_turns"],
         summary_text=budget.sections["summary"],
         memory_text=budget.sections["memory"],
@@ -389,20 +473,102 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     )
 
     yield _sse("status", {"step": "generation", "message": "Generating response"})
-    stream = _create_with_retry(
-        model=MODEL,
-        messages=messages,
-        stream=True,
-        timeout=120,
-        **_chat_kwargs(_max_tokens_for_query(query)),
-    )
     full = ""
-    for chunk in stream:
-        delta = chunk.choices[0].delta.content if chunk.choices else None
-        if delta:
-            full += delta
-            yield _sse("token", {"text": delta})
-            await asyncio.sleep(0)
+    if long_answer and outline:
+        # Long answers: write each planned section in its own call so every section gets real depth.
+        sections_todo = outline + ["Key points"]
+        per = max(200, int(target_words / len(outline)))
+        for idx, sec in enumerate(sections_todo):
+            yield _sse("status", {"step": "generation", "message": f"Writing section {idx + 1} of {len(sections_todo)}"})
+            if sec == "Key points":
+                instr = ("Write only the final section '## Key points': 4-6 short lines a parent can remember, "
+                         "no citations, no new information.")
+                max_out = 400
+            else:
+                instr = (f"Write only the section '## {sec}' of the guide, about {per} words. Go in depth: explain why "
+                         "it matters for children, give concrete examples and specific steps, and cite passages as [n] "
+                         "where they support a claim. Do not repeat points from earlier sections"
+                         + (" (already written: " + "; ".join(sections_todo[:idx]) + ")" if idx else "")
+                         + ". No introduction or conclusion. Start with the heading.")
+                max_out = int(per * 1.7) + 200
+            prior = [{"role": "assistant", "content": full}] if full else []
+            stream = _create_with_retry(
+                model=MODEL,
+                messages=messages + prior + [{"role": "user", "content": instr}],
+                stream=True,
+                timeout=120,
+                **_chat_kwargs(max_out),
+            )
+            first = True
+            for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    if first:
+                        delta = ("\n\n" if full else "") + delta.lstrip()
+                        first = False
+                    full += delta
+                    yield _sse("token", {"text": delta})
+                    await asyncio.sleep(0)
+    else:
+        stream = _create_with_retry(
+            model=MODEL,
+            messages=messages,
+            stream=True,
+            timeout=120,
+            **_chat_kwargs(_max_tokens_for_query(query)),
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content if chunk.choices else None
+            if delta:
+                full += delta
+                yield _sse("token", {"text": delta})
+                await asyncio.sleep(0)
+
+    # gpt-4o-mini often stops before the end of a long outline: continue with the sections still missing.
+    for _ in range(4):
+        if not long_answer or outline:
+            break
+        written = {h.strip().lower() for h in re.findall(r"(?m)^#{1,4}\s+(.+)$", full)}
+        def _covered(sec: str) -> bool:
+            words_ = set(re.findall(r"[a-z]{3,}", sec.lower()))
+            return any(len(words_ & set(re.findall(r"[a-z]{3,}", h))) >= max(1, int(0.6 * len(words_))) for h in written)
+        missing = [sec for sec in outline if not _covered(sec)] if outline else []
+        needs_key_points = not any("key point" in h for h in written)
+        if outline and not missing and not needs_key_points:
+            break
+        if not outline and len(full.split()) >= 0.85 * target_words:
+            break
+        per = max(150, target_words // (len(outline) + 1)) if outline else 400
+        todo = (("Write the remaining sections, in order, each as a ## heading of about "
+                 f"{per} words: " + "; ".join(missing) + ". Then end with '## Key points' (4-6 short lines).")
+                if missing else "Finish with '## Key points' (4-6 short lines) summarizing the guide.")
+        if not outline:
+            todo = (f"Continue with about {target_words - len(full.split())} more words in new, practical sections on "
+                    "the same topic, then end with '## Key points' (4-6 short lines).")
+        cont = _create_with_retry(
+            model=MODEL,
+            messages=messages + [
+                {"role": "assistant", "content": full},
+                {"role": "user", "content": (
+                    f"Continue the same guide. {todo} Same evidence and [n] citation rules, same voice, no repetition "
+                    "of earlier points, no new introduction. Start directly with the next ## heading.")},
+            ],
+            stream=True,
+            timeout=120,
+            **_chat_kwargs(min(12000, int(per * (len(missing) + 1) * 1.6) + 400)),
+        )
+        added = ""
+        for chunk in cont:
+            delta = chunk.choices[0].delta.content if chunk.choices else None
+            if delta:
+                if not added:
+                    delta = "\n\n" + delta.lstrip()
+                added += delta
+                full += delta
+                yield _sse("token", {"text": delta})
+                await asyncio.sleep(0)
+        if len(added.split()) < 40:
+            break
 
     cleaned = _tidy_answer(full)
     if not rag_docs:
