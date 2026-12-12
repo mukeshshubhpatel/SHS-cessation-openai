@@ -118,15 +118,24 @@ def _small_talk_reply(query: str) -> Optional[str]:
     return None
 
 
+_GENERIC_SOURCES = {"", "pinecone", "session", "unknown", "other", "none"}
+
+
+def _source_name(d: Dict) -> str:
+    """Most informative label for a passage: document name first, then verified source."""
+    for key in ("source", "verified_source", "document_name"):
+        val = re.sub(r"\.(pdf|docx?)$", "", str(d.get(key) or "").strip(), flags=re.I)
+        if val.lower() not in _GENERIC_SOURCES:
+            return val
+    return "SHS knowledge base"
+
+
 def _sources_footer(docs: List[Dict]) -> str:
-    """Numbered source list matching the [n] markers in the evidence block."""
-    lines, seen = [], set()
+    """Numbered source list matching the [n] markers in the evidence block (same numbering)."""
+    groups: Dict[str, List[int]] = {}
     for i, d in enumerate(docs[:5], 1):
-        src = re.sub(r"\.(pdf|docx?)$", "", (d.get("verified_source") or d.get("source") or "").strip(), flags=re.I)
-        if not src or src.lower() in {"pinecone", "session", "unknown"} or src in seen:
-            continue
-        seen.add(src)
-        lines.append(f"[{i}] {src}")
+        groups.setdefault(_source_name(d), []).append(i)
+    lines = ["".join(f"[{n}]" for n in nums) + f" {name}" for name, nums in groups.items()]
     return ("\n\n**Sources**\n" + "\n".join(lines)) if lines else ""
 
 

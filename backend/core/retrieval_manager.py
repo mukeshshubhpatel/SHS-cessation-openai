@@ -51,7 +51,9 @@ class RetrievalManager:
     def evidence_block(docs: List[Dict], max_items: int = 5) -> str:
         lines = []
         for i, d in enumerate(docs[:max_items], 1):
-            source = (d.get("verified_source") or d.get("source") or "Unknown").strip()
+            source = next((str(d.get(k) or "").strip() for k in ("source", "verified_source")
+                           if str(d.get(k) or "").strip().lower() not in {"", "other", "pinecone", "unknown"}),
+                          "SHS knowledge base")
             score = float(d.get("score", 0.0))
             snippet = re.sub(r"\s+", " ", (d.get("text") or "").strip())[:360]
             if snippet:

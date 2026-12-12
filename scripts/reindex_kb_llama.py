@@ -50,7 +50,8 @@ for ns in SOURCE_NS:
                     continue
                 ok = isinstance(mv, (str, int, float, bool)) or (isinstance(mv, list) and all(isinstance(x, str) for x in mv))
                 rec[mk] = mv if ok else str(mv)
-            rec.setdefault("source", str(meta.get("document_name") or meta.get("verified_source") or "SHS knowledge base"))
+            if not str(rec.get("source") or "").strip():
+                rec["source"] = str(meta.get("document_name") or meta.get("verified_source") or "SHS knowledge base (curated FAQ)")
             records.append(rec)
 print(f"{len(records)} passages to write, {skipped} skipped")
 

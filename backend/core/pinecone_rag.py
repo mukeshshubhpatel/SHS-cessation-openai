@@ -88,7 +88,7 @@ class PineconeRAG:
         if not clean:
             return []
 
-        fields = ["text", "chunk_text", "source", "verified_source", "topic", "age_relevance"]
+        fields = ["text", "chunk_text", "source", "verified_source", "document_name", "topic", "age_relevance"]
         matches: List[Dict] = []
 
         def _get(obj, key, default=None):
@@ -100,18 +100,16 @@ class PineconeRAG:
             if self.search_mode == "vector":
                 return []
 
-            search_kwargs = {
-                "top_k": max(8, top_k),
-                "inputs": {"text": clean},
-                "fields": fields,
-            }
-            if self.namespace:
-                search_kwargs["namespace"] = self.namespace
-
-            results = self._index.search(**search_kwargs)
+            # Pinecone SDK v6+: search(namespace=..., query={"inputs":..., "top_k":...}, fields=[...])
+            results = self._index.search(
+                namespace=self.namespace or "__default__",
+                query={"inputs": {"text": clean}, "top_k": max(16, top_k * 2)},
+                fields=fields,
+            )
             hits = _get(results, "result", {})
             hits = _get(hits, "hits", []) or []
 
+            seen_text = set()
             for hit in hits:
                 fields_map = _get(hit, "fields", {}) or {}
                 age_relevance = str(_get(fields_map, "age_relevance", "all") or "all")
@@ -123,13 +121,14 @@ class PineconeRAG:
                     or _get(fields_map, "content")
                     or ""
                 )
-                if not text:
+                if not text or text.strip() in seen_text:  # skip duplicate passages
                     continue
+                seen_text.add(text.strip())
                 matches.append(
                     {
                         "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
                         "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
-                        "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or "Pinecone",
+                        "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or _get(fields_map, "document_name") or "SHS knowledge base (curated FAQ)",
                         "verified_source": _get(fields_map, "verified_source") or _get(fields_map, "source") or "",
                         "topic": _get(fields_map, "topic", ""),
                         "age_relevance": age_relevance,
@@ -150,9 +149,9 @@ class PineconeRAG:
                         continue
                     matches.append(
                         {
-                            "id": _get(hit, "id", "") or "",
-                            "score": float(_get(hit, "score", 0.0) or 0.0),
-                            "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or "Pinecone",
+                            "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
+                            "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
+                            "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or _get(fields_map, "document_name") or "SHS knowledge base (curated FAQ)",
                             "verified_source": _get(fields_map, "verified_source") or _get(fields_map, "source") or "",
                             "topic": _get(fields_map, "topic", ""),
                             "age_relevance": _get(fields_map, "age_relevance", "all") or "all",
@@ -161,5 +160,7 @@ class PineconeRAG:
                     )
 
             return matches[:top_k]
-        except Exception:
+        except Exception as exc:  # keep the chat working, but make the failure visible in logs
+            print(f"[pinecone_rag] search failed: {type(exc).__name__}: {exc}", flush=True)
+            self._error = f"{type(exc).__name__}: {exc}"
             return []
