@@ -142,42 +142,61 @@ function renderMessageBody(text: string): ReactNode {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (!normalized) return null;
 
-  const blocks = normalized.split(/\n{2,}/);
-  return blocks.map((block, index) => {
-    const lines = block.split("\n");
-    const isBullets = lines.every((line) => /^(\-|\*)\s+/.test(line.trim()));
-
-    if (isBullets) {
-      return (
-        <ul key={index} className="msg-list">
-          {lines.map((line, i) => {
-            const body = line.trim().replace(/^(\-|\*)\s+/, "");
-            return <li key={i}>{parseInline(body)}</li>;
-          })}
-        </ul>
-      );
-    }
-
-    const headingMatch = block.match(/^(#{1,3})\s+(.*)$/);
-    if (headingMatch) {
-      return (
-        <p key={index} className="msg-heading">
-          {parseInline(headingMatch[2])}
+  // Line-based Markdown: headings (# to ######) anywhere, bullet and numbered lists, paragraphs.
+  const out: ReactNode[] = [];
+  let para: string[] = [];
+  let list: { ordered: boolean; start: number; items: string[] } | null = null;
+  const flushPara = () => {
+    if (para.length) {
+      const lines = para;
+      out.push(
+        <p key={out.length} className="msg-paragraph">
+          {lines.map((line, i) => (
+            <span key={i}>
+              {parseInline(line)}
+              {i < lines.length - 1 ? <br /> : null}
+            </span>
+          ))}
         </p>
       );
+      para = [];
     }
+  };
+  const flushList = () => {
+    if (list) {
+      const items = list.items.map((item, i) => <li key={i}>{parseInline(item)}</li>);
+      out.push(list.ordered ? <ol key={out.length} className="msg-list" start={list.start}>{items}</ol> : <ul key={out.length} className="msg-list">{items}</ul>);
+      list = null;
+    }
+  };
 
-    return (
-      <p key={index} className="msg-paragraph">
-        {lines.map((line, i) => (
-          <span key={i}>
-            {parseInline(line)}
-            {i < lines.length - 1 ? <br /> : null}
-          </span>
-        ))}
-      </p>
-    );
-  });
+  for (const raw of normalized.split("\n")) {
+    const line = raw.trim();
+    const heading = line.match(/^#{1,6}\s+(.*?)\s*#*$/);
+    const bullet = line.match(/^[-*\u2022]\s+(.*)$/);
+    const numbered = line.match(/^(\d+)[.)]\s+(.*)$/);
+    if (!line) {
+      flushPara(); // keep an open list going across blank lines so numbering doesn't restart
+    } else if (heading) {
+      flushPara();
+      flushList();
+      out.push(<p key={out.length} className="msg-heading">{parseInline(heading[1])}</p>);
+    } else if (bullet || numbered) {
+      flushPara();
+      const ordered = Boolean(numbered);
+      if (list && list.ordered !== ordered) flushList();
+      if (!list) list = { ordered, start: numbered ? Number(numbered[1]) : 1, items: [] };
+      list.items.push((bullet ? bullet[1] : numbered![2]).trim());
+    } else if (list && /^\s{2,}\S/.test(raw)) {
+      list.items[list.items.length - 1] += " " + line; // continuation of a list item
+    } else {
+      flushList();
+      para.push(line);
+    }
+  }
+  flushPara();
+  flushList();
+  return out;
 }
 
 function ChatMessage({
@@ -450,6 +469,11 @@ export function App() {
 
     const url = `${API_BASE}/chat/stream?session_id=${encodeURIComponent(sessionId)}&user_age=${ageValue}&query=${encodeURIComponent(q)}`;
 
+    let gotFirstEvent = false;
+    const wakeTimer = window.setTimeout(() => {
+      if (!gotFirstEvent) setStatus("Waking up the server. The first reply can take up to a minute...");
+    }, 6000);
+
     try {
       const res = await fetch(url, {
         method: "GET",
@@ -466,6 +490,7 @@ export function App() {
       let buffer = "";
       let assistantText = "";
       let ragDocsUsed = 0;
+      let finished = false;
 
       while (true) {
         const chunk = await reader.read();
@@ -492,6 +517,7 @@ export function App() {
             continue;
           }
 
+          gotFirstEvent = true;
           if (event === "status") {
             setStatus(data.message || "Working...");
           } else if (event === "token") {
@@ -509,7 +535,10 @@ export function App() {
               { ...assistantMsg, text: nextText, status: "failed", role: "error", meta: { ragDocsUsed: 0 } }
             ]);
             lastFailedRequestRef.current = { requestId, controller, sessionId, prompt: q, age: ageValue };
+            finished = true;
+            return;
           } else if (event === "done") {
+            finished = true;
             ragDocsUsed = Number(data.rag_docs_used ?? ragDocsUsed ?? 0);
             setStatus("Complete");
             setDrafts((prev) => ({ ...prev, [sessionId]: "" }));
@@ -524,6 +553,14 @@ export function App() {
         }
       }
 
+      if (!finished) {
+        // Stream closed without a "done" event: the server dropped the connection.
+        throw new Error(
+          assistantText
+            ? "The reply was cut off because the connection dropped. Please tap Retry."
+            : "The chat service did not respond. Please tap Retry."
+        );
+      }
       updateSessionMessages(sessionId, [
         ...baseMessages.slice(0, -1),
         { ...assistantMsg, text: assistantText, status: "done", meta: { ragDocsUsed } }
@@ -549,6 +586,7 @@ export function App() {
       ]);
       lastFailedRequestRef.current = { requestId, controller, sessionId, prompt: q, age: ageValue };
     } finally {
+      window.clearTimeout(wakeTimer);
       if (streamRef.current?.requestId === requestId) {
         streamRef.current = null;
         setLoading(false);

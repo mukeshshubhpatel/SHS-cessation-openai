@@ -468,13 +468,23 @@ a {
 }
 
 .msg-heading {
-  margin: 0 0 10px;
+  margin: 14px 0 6px;
   font-size: 1rem;
+  font-weight: 700;
+}
+
+.msg-heading:first-child {
+  margin-top: 0;
 }
 
 .msg-list {
-  margin: 0;
-  padding-left: 20px;
+  margin: 8px 0;
+  padding-left: 22px;
+}
+
+.msg-paragraph + .msg-list,
+.msg-list + .msg-paragraph {
+  margin-top: 10px;
 }
 
 .msg-list li + li {

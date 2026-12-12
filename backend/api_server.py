@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, InternalServerError, OpenAI, RateLimitError
 from dotenv import load_dotenv, dotenv_values
 
 from core.context_manager import ContextManager
@@ -184,7 +184,28 @@ def _looks_incomplete(text: str) -> bool:
     return False
 
 
+def _create_with_retry(**kwargs):
+    """Call OpenAI once more after a short pause if the first try hits a temporary error."""
+    try:
+        return openai_client.chat.completions.create(**kwargs)
+    except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
+        print(f"[api_server] OpenAI temporary error, retrying once: {type(exc).__name__}")
+        time.sleep(2)
+        return openai_client.chat.completions.create(**kwargs)
+
+
 async def _generate_stream(session_id: str, user_age: int, query: str):
+    """Wrap the real generator so any failure reaches the browser as an error event
+    instead of a silently closed connection (which left the chat stuck)."""
+    try:
+        async for event in _generate_stream_inner(session_id, user_age, query):
+            yield event
+    except Exception as exc:  # noqa: BLE001
+        print(f"[api_server] stream failed: {type(exc).__name__}: {exc}")
+        yield _sse("error", {"message": "Sorry, I couldn't finish that answer because of a temporary problem. Please tap Retry."})
+
+
+async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     t0 = time.time()
     age_tier = 3 if user_age >= 18 else (2 if user_age >= 14 else 1)
     if age_tier == 1:
@@ -283,7 +304,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
     )
 
     yield _sse("status", {"step": "generation", "message": "Generating response"})
-    stream = openai_client.chat.completions.create(
+    stream = _create_with_retry(
         model=MODEL,
         messages=messages,
         temperature=0.1,
@@ -315,7 +336,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
                 ),
             },
         ]
-        completion_rsp = openai_client.chat.completions.create(
+        completion_rsp = _create_with_retry(
             model=MODEL,
             messages=completion_messages,
             temperature=0.1,
@@ -334,8 +355,11 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
     store.append_message(session_id, "user", query, turn_index)
     store.append_message(session_id, "assistant", cleaned, turn_index + 1)
 
-    updated_summary = summarizer.update(summary, store.get_messages(session_id, limit=250))
-    store.upsert_summary(session_id, updated_summary)
+    try:
+        updated_summary = summarizer.update(summary, store.get_messages(session_id, limit=250))
+        store.upsert_summary(session_id, updated_summary)
+    except Exception as exc:  # noqa: BLE001  (a failed summary must not cut off the reply)
+        print(f"[api_server] summary update failed: {type(exc).__name__}: {exc}")
     store.log_metric(
         session_id=session_id,
         tokens_in=budget.tokens_in,
