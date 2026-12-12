@@ -220,12 +220,17 @@ a {
 .chat-panel {
   min-width: 0;
   height: var(--app-height, 100dvh);
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  /* Column layout: header, optional banner, scrolling messages, input box.
+     (The old 4-row grid broke when the banner was hidden: the message list took an
+     auto-height row, grew with every answer and pushed the input box off screen.) */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: linear-gradient(180deg, var(--panel), color-mix(in oklab, var(--panel) 88%, transparent));
 }
 
 .chat-header {
+  flex: 0 0 auto;
   padding: 18px 28px 16px;
   border-bottom: 1px solid var(--border);
   display: flex;
@@ -261,6 +266,7 @@ a {
 }
 
 .banner {
+  flex: 0 0 auto;
   margin: 14px 20px 0;
   padding: 12px 14px;
   border-radius: var(--radius-md);
@@ -279,6 +285,7 @@ a {
 }
 
 .chat {
+  flex: 1 1 auto;
   overflow: auto;
   min-height: 0;
   padding: 10px 0 24px;
@@ -528,6 +535,7 @@ a {
   grid-template-columns: minmax(0, 1fr) 48px;
   grid-template-rows: auto auto;
   gap: 10px;
+  flex: 0 0 auto;
   position: relative;
   bottom: auto;
   z-index: 2;
