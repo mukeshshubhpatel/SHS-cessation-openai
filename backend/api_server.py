@@ -145,12 +145,28 @@ def _source_label(d: Dict) -> str:
     return f"[{name}]({url})" if d.get("origin") == "official" and url.startswith("http") else name
 
 
+def _citable(d: Dict) -> bool:
+    """Only official guidance and published studies are shown as sources; unreferenced FAQ text is not."""
+    if d.get("origin") == "faq_reviewed":
+        return False
+    return _source_name(d) != "SHS clinic FAQ (reviewed)"
+
+
+def _strip_uncitable_markers(text: str, docs: List[Dict]) -> str:
+    """Remove [n] markers that point at passages we don't list as sources."""
+    bad = {i for i, d in enumerate(docs[:6], 1) if not _citable(d)}
+    if not bad:
+        return text
+    text = re.sub(r"\[(\d+)\]", lambda m: "" if int(m.group(1)) in bad else m.group(0), text)
+    return re.sub(r"[ \t]+([.,;:])", r"\1", text)
+
+
 def _sources_footer(docs: List[Dict], answer: str = "") -> str:
     """Source list for the [n] markers the answer actually used (same numbering as the evidence block)."""
     cited = {int(n) for n in re.findall(r"\[(\d+)\]", answer or "")}
     groups: Dict[str, List[int]] = {}
     for i, d in enumerate(docs[:6], 1):
-        if cited and i not in cited:
+        if not _citable(d) or (cited and i not in cited):
             continue
         if not cited and float(d.get("score", 0.0)) < 0.3:  # no markers: list only clearly relevant passages
             continue
@@ -391,6 +407,7 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     cleaned = _tidy_answer(full)
     if not rag_docs:
         cleaned = re.sub(r"\s?\[\d+(?:\]\[\d+)*\]", "", cleaned)  # no sources -> no citation markers
+    cleaned = _strip_uncitable_markers(cleaned, rag_docs)
     footer = _sources_footer(rag_docs, cleaned)
     if footer:
         cleaned = f"{cleaned}{footer}"
