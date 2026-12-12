@@ -21,9 +21,13 @@ class PromptBuilder:
         developer_rules = (
             "Follow these rules strictly:\n"
             f"{(safety_rules or '').strip()}\n"
-            "- Use only grounded evidence for medical claims.\n"
-            "- If evidence is missing, state uncertainty briefly.\n"
-            "- Keep tone empathetic and practical."
+            "- When RAG evidence is provided, build the answer from it: use its facts, numbers and advice, "
+            "and cite the matching source number in square brackets after each claim, e.g. [1] or [2][3].\n"
+            "- Do not cite a number that is not in the evidence, and do not add a source list (the app adds it).\n"
+            "- If the evidence does not cover part of the question, say so briefly and give only widely "
+            "accepted CDC/NHS/WHO guidance for that part, without a citation.\n"
+            "- Keep tone empathetic and practical. Answer the actual question first; do not lecture on "
+            "unrelated topics."
         )
         user_payload = (
             f"User query:\n{user_query}\n\n"

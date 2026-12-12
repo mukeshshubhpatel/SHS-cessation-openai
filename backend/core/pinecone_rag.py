@@ -127,8 +127,8 @@ class PineconeRAG:
                     continue
                 matches.append(
                     {
-                        "id": _get(hit, "id", "") or "",
-                        "score": float(_get(hit, "score", 0.0) or 0.0),
+                        "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
+                        "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
                         "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or "Pinecone",
                         "verified_source": _get(fields_map, "verified_source") or _get(fields_map, "source") or "",
                         "topic": _get(fields_map, "topic", ""),

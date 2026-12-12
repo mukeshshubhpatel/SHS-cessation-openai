@@ -60,6 +60,9 @@ pinecone_rag = PineconeRAG(
     search_mode=os.getenv("PINECONE_SEARCH_MODE", "text"),
 )
 
+# Pinecone matches below this similarity are treated as "not relevant" (llama-text-embed-v2 cosine).
+MIN_RAG_SCORE = float(os.getenv("MIN_RAG_SCORE", "0.2"))
+
 app = FastAPI(title="SHS Chat API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
@@ -84,10 +87,53 @@ def _is_shs_related(query: str) -> bool:
     return any(t in q for t in terms)
 
 
+_GREETING = re.compile(r"^(hi+|hey+|hello+|hiya|yo|good (morning|afternoon|evening)|greetings|namaste|hola)\b", re.I)
+_THANKS = re.compile(r"^(thanks|thank you|thx|ty|appreciate it|great,? thanks)\b", re.I)
+_BYE = re.compile(r"^(bye|goodbye|see you|see ya|good night|take care)\b", re.I)
+_HOW_ARE_YOU = re.compile(r"^(how are you|how r u|how's it going|what's up|whats up|sup)\b", re.I)
+_WHO = re.compile(r"^(who are you|what are you|what can you do|what do you do|help)\??$", re.I)
+_ACK = re.compile(r"^(ok|okay|k|cool|nice|great|got it|alright|sure|yes|no)[.!]*$", re.I)
+
+
+def _small_talk_reply(query: str) -> Optional[str]:
+    """Short, friendly replies for greetings and chit-chat, so they skip the health-education pipeline."""
+    q = re.sub(r"[!.?,\s]+$", "", (query or "").strip())
+    if not q or len(q.split()) > 6 or _is_shs_related(q):
+        return None
+    if _GREETING.match(q):
+        return ("Hi there! 👋 I'm here to help you protect your child from secondhand smoke and to support "
+                "you if you're thinking about quitting. What would you like to talk about?")
+    if _HOW_ARE_YOU.match(q):
+        return "I'm doing well, thanks for asking! How can I help you and your family today?"
+    if _THANKS.match(q):
+        return "You're welcome! Feel free to ask me anything else about keeping your child smoke-free."
+    if _BYE.match(q):
+        return "Take care! Come back anytime you have questions. Every step toward a smoke-free home matters."
+    if _WHO.match(q) or _WHO.match(q + "?"):
+        return ("I'm a support assistant for parents and caregivers. I can explain how secondhand and thirdhand "
+                "smoke affect children, share practical ways to keep your home and car smoke-free, and help "
+                "you plan a quit attempt. What would you like to know?")
+    if _ACK.match(q):
+        return "Is there anything else you'd like to know about protecting your child from smoke?"
+    return None
+
+
+def _sources_footer(docs: List[Dict]) -> str:
+    """Numbered source list matching the [n] markers in the evidence block."""
+    lines, seen = [], set()
+    for i, d in enumerate(docs[:5], 1):
+        src = re.sub(r"\.(pdf|docx?)$", "", (d.get("verified_source") or d.get("source") or "").strip(), flags=re.I)
+        if not src or src.lower() in {"pinecone", "session", "unknown"} or src in seen:
+            continue
+        seen.add(src)
+        lines.append(f"[{i}] {src}")
+    return ("\n\n**Sources**\n" + "\n".join(lines)) if lines else ""
+
+
 def _fallback_evidence(query: str) -> str:
     return (
-        "No Pinecone retrieval snippets were available. Use established CDC/NHS/WHO facts only, "
-        "avoid speculation, and provide practical actions for reducing SHS exposure."
+        "NO SOURCES AVAILABLE for this question. Answer from widely accepted CDC/NHS/WHO guidance only, "
+        "avoid speculation, and do NOT use bracketed citation numbers such as [1]."
     )
 
 
@@ -138,6 +184,16 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
 
     store.upsert_session(session_id, user_age, age_tier)
     history = store.get_messages(session_id, limit=250)
+
+    quick = _small_talk_reply(query)
+    if quick:
+        yield _sse("token", {"text": quick})
+        turn_index = len(history) + 1
+        store.append_message(session_id, "user", query, turn_index)
+        store.append_message(session_id, "assistant", quick, turn_index + 1)
+        yield _sse("done", {"final": quick, "session_id": session_id, "rag_docs_used": 0,
+                            "trimmed_context": False, "sources": []})
+        return
     summary = store.get_summary(session_id)
     memory = store.get_user_memory(session_id)
     if not memory:
@@ -156,7 +212,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
 
     rag_docs: List[Dict] = []
     cache_hit = False
-    if _is_shs_related(query):
+    if True:  # retrieve for every real question; small talk already returned above
         cache_key = retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", query)
         cached = store.get_retrieval_cache(cache_key)
         if cached is not None:
@@ -164,6 +220,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
             cache_hit = True
         else:
             pinecone_docs = pinecone_rag.search(query, "adult" if age_tier == 3 else "teen", top_k=8)
+            pinecone_docs = [d for d in pinecone_docs if float(d.get("score", 0.0)) >= MIN_RAG_SCORE]
             if pinecone_docs:
                 rag_docs = retrieval_manager.rerank_dedupe(query, pinecone_docs, keep=5)
                 store.upsert_retrieval_cache(cache_key, rag_docs)
@@ -234,6 +291,8 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
             await asyncio.sleep(0)
 
     cleaned = re.sub(r"\n{3,}", "\n\n", full).strip()
+    if not any(d.get("source") != "Session" for d in rag_docs):
+        cleaned = re.sub(r"\s?\[\d+(?:\]\[\d+)*\]", "", cleaned)  # no sources -> no citation markers
     if _looks_incomplete(cleaned):
         completion_messages = [
             {"role": "system", "content": MEDICAL_PREFIX},
@@ -258,6 +317,10 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
         if extra:
             cleaned = f"{cleaned} {extra}".strip()
             yield _sse("token", {"text": f" {extra}"})
+    footer = _sources_footer([d for d in rag_docs if d.get("source") != "Session"])
+    if footer:
+        cleaned = f"{cleaned}{footer}"
+        yield _sse("token", {"text": footer})
     turn_index = len(history) + 1
     store.append_message(session_id, "user", query, turn_index)
     store.append_message(session_id, "assistant", cleaned, turn_index + 1)
@@ -281,6 +344,7 @@ async def _generate_stream(session_id: str, user_age: int, query: str):
             "session_id": session_id,
             "rag_docs_used": len(rag_docs),
             "trimmed_context": budget.trimmed_context,
+            "sources": [d.get("verified_source") or d.get("source") for d in rag_docs],
         },
     )
 
