@@ -19,25 +19,27 @@ class PromptBuilder:
         followup_link: str,
     ) -> List[Dict[str, str]]:
         developer_rules = (
-            "Follow these rules strictly:\n"
             f"{(safety_rules or '').strip()}\n"
-            "- When RAG evidence is provided, build the answer from it: use its facts, numbers and advice, "
-            "and cite the matching source number in square brackets after each claim, e.g. [1] or [2][3].\n"
-            "- Do not cite a number that is not in the evidence, and do not add a source list (the app adds it).\n"
-            "- If the evidence does not cover part of the question, say so briefly and give only widely "
-            "accepted CDC/NHS/WHO guidance for that part, without a citation.\n"
-            "- Keep tone empathetic and practical. Answer the actual question first; do not lecture on "
-            "unrelated topics."
+            "Using the evidence:\n"
+            "- The passages under EVIDENCE were retrieved from the clinic's knowledge base for this question, "
+            "ranked by relevance (1.0 = highly relevant). Build your answer from the relevant ones and ignore the rest.\n"
+            "- After a sentence that relies on a passage, add its number in square brackets, e.g. [2]. Put markers at the "
+            "end of the sentence, at most two per sentence, and only use numbers that appear in EVIDENCE. "
+            "Do not write a source list; the app adds it.\n"
+            "- Rephrase in your own plain words. Do not copy long phrases or mention 'the passage', 'the evidence', "
+            "'the knowledge base' or 'studies show' without saying what they showed.\n"
+            "- If no passage answers the question, give only settled official guidance without any [n] markers, "
+            "and say briefly when the answer depends on the person's situation.\n"
+            "- Use RECENT CONVERSATION to understand follow-up questions, and do not repeat advice you already gave."
         )
         user_payload = (
-            f"User query:\n{user_query}\n\n"
-            f"Response directive:\n{response_directive or '(none)'}\n\n"
-            f"Recent turns:\n{recent_turns_text or '(none)'}\n\n"
-            f"Rolling summary JSON:\n{summary_text or '{}'}\n\n"
-            f"User memory JSON:\n{memory_text or '{}'}\n\n"
-            f"Follow-up anchor:\n{followup_link or '(none)'}\n\n"
-            f"RAG evidence:\n{rag_evidence or '(none)'}\n\n"
-            "Write the best possible final answer now."
+            f"PARENT'S QUESTION:\n{user_query}\n\n"
+            f"FORMAT REQUEST:\n{response_directive or '(none)'}\n\n"
+            f"RECENT CONVERSATION:\n{recent_turns_text or '(none)'}\n\n"
+            f"WHAT WE KNOW ABOUT THIS PARENT (JSON):\n{memory_text or '{}'}\n\n"
+            f"CONVERSATION SUMMARY (JSON):\n{summary_text or '{}'}\n\n"
+            f"EVIDENCE:\n{rag_evidence or '(none)'}\n\n"
+            "Write your reply to the parent now."
         )
         return [
             {"role": "system", "content": self.base_system_prompt},

@@ -3,6 +3,9 @@ import re
 from typing import Dict, List, Tuple
 
 
+_STAT = re.compile(r"\d+(\.\d+)?\s*(%|percent|times|-fold|x\b)|\b(twice|double|triple|half)\b", re.I)
+
+
 class RetrievalManager:
     """Retrieval rerank + dedupe + cache-key helpers."""
 
@@ -29,18 +32,19 @@ class RetrievalManager:
             text = (d.get("text") or "").strip()
             if not text:
                 continue
-            base = float(d.get("score", 0.0))
-            overlap = self._jaccard(q, text[:800])
-            score = (base * 0.55) + (overlap * 1.25)
-            if overlap < 0.05:
-                score -= 0.35
+            if d.get("reranked"):
+                score = float(d.get("score", 0.0))  # cross-encoder score already measures relevance
+            else:
+                base = float(d.get("score", 0.0))
+                overlap = self._jaccard(q, text[:800])
+                score = (base * 0.55) + (overlap * 1.25) - (0.35 if overlap < 0.05 else 0.0)
             ranked.append((score, d))
         ranked.sort(key=lambda x: x[0], reverse=True)
 
         result: List[Dict] = []
         for _, doc in ranked:
             text = (doc.get("text") or "").strip()
-            if any(self._jaccard(text[:700], (x.get("text") or "")[:700]) > 0.82 for x in result):
+            if any(self._jaccard(text[:700], (x.get("text") or "")[:700]) > 0.6 for x in result):
                 continue
             result.append(doc)
             if len(result) >= keep:
@@ -48,14 +52,24 @@ class RetrievalManager:
         return result
 
     @staticmethod
-    def evidence_block(docs: List[Dict], max_items: int = 5) -> str:
+    def evidence_block(docs: List[Dict], max_items: int = 6) -> str:
+        """Numbered passages for the prompt, labelled published vs unreferenced so the model knows
+        which ones it may quote numbers from."""
+        generic = {"", "other", "pinecone", "unknown", "shs knowledge base (curated faq)"}
         lines = []
         for i, d in enumerate(docs[:max_items], 1):
-            source = next((str(d.get(k) or "").strip() for k in ("source", "verified_source")
-                           if str(d.get(k) or "").strip().lower() not in {"", "other", "pinecone", "unknown"}),
-                          "SHS knowledge base")
+            name = ""
+            for k in ("source", "verified_source", "document_name"):
+                val = str(d.get(k) or "").strip()
+                if val.lower() not in generic:
+                    name = re.sub(r"\.(pdf|docx?)$", "", val, flags=re.I)
+                    break
+            label = f"published document: {name}" if name else "clinic FAQ, unreferenced"
             score = float(d.get("score", 0.0))
-            snippet = re.sub(r"\s+", " ", (d.get("text") or "").strip())[:360]
+            snippet = re.sub(r"\s+", " ", (d.get("text") or "").strip())[:1400]
+            if not name:
+                # Unreferenced FAQ text: drop sentences with statistics so unsourced numbers can't be repeated.
+                snippet = " ".join(s for s in re.split(r"(?<=[.!?])\s+", snippet) if not _STAT.search(s))
             if snippet:
-                lines.append(f"[{i}] {source} | relevance={score:.3f} | {snippet}")
+                lines.append(f"[{i}] ({label}; relevance {score:.2f})\n{snippet}\n")
         return "\n".join(lines)

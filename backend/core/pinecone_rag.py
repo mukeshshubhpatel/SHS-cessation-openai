@@ -27,6 +27,32 @@ def _clean_query(query: str) -> str:
     return re.sub(r"\s+", " ", query).strip()
 
 
+RERANK_MODEL = os.getenv("PINECONE_RERANK_MODEL", "bge-reranker-v2-m3")
+
+_REF_PATTERNS = re.compile(r"doi:|doi\.org|journals\.permissions|all rights reserved|published by oxford|"
+                           r"downloaded from|creativecommons|pmid", re.I)
+_ET_AL = re.compile(r"et al\.", re.I)
+
+
+def _tidy(text: str) -> str:
+    """Remove PDF extraction noise (replacement characters, broken hyphenation, extra spaces)."""
+    text = str(text or "").replace("\ufffd", " ").replace("\u00ad", "")
+    text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_junk(text: str) -> bool:
+    """Reference lists, copyright notices and survey-item dumps carry no usable advice."""
+    if len(text) < 60:
+        return True
+    refs, cites = len(_REF_PATTERNS.findall(text)), len(_ET_AL.findall(text))
+    if refs >= 2 or cites >= 4 or (refs >= 1 and cites >= 2):  # reference list / copyright page
+        return True
+    words = text.split()
+    # PDF text with the spaces lost ("talkedaboutsmokingwithsomeone...") is unreadable
+    return bool(words) and sum(len(w) > 25 for w in words) / len(words) > 0.08
+
+
 class PineconeRAG:
     """Thin Pinecone search wrapper for SHS retrieval."""
 
@@ -80,8 +106,15 @@ class PineconeRAG:
     def error_message(self) -> Optional[str]:
         return self._error
 
-    def search(self, query: str, age_category: str, top_k: int = 5) -> List[Dict]:
-        if not self._ready or self._index is None:
+    def search(self, query: str, age_category: str, top_k: int = 6) -> List[Dict]:
+        """Semantic search, then Pinecone's cross-encoder reranker (bge-reranker-v2-m3).
+
+        The reranker reads the question and each passage together, so its score is a much
+        better relevance signal than raw embedding similarity. Returned "score" is the
+        rerank score (0-1) when reranking worked, otherwise the embedding similarity, and
+        "reranked" says which.
+        """
+        if not self._ready or self._index is None or self.search_mode == "vector":
             return []
 
         clean = _clean_query(query)
@@ -89,78 +122,62 @@ class PineconeRAG:
             return []
 
         fields = ["text", "chunk_text", "source", "verified_source", "document_name", "topic", "age_relevance"]
-        matches: List[Dict] = []
 
         def _get(obj, key, default=None):
             if isinstance(obj, dict):
                 return obj.get(key, default)
             return getattr(obj, key, default)
 
-        try:
-            if self.search_mode == "vector":
-                return []
-
-            # Pinecone SDK v6+: search(namespace=..., query={"inputs":..., "top_k":...}, fields=[...])
-            results = self._index.search(
+        def _run(rerank: bool):
+            kwargs = dict(
                 namespace=self.namespace or "__default__",
-                query={"inputs": {"text": clean}, "top_k": max(16, top_k * 2)},
+                query={"inputs": {"text": clean}, "top_k": 40},
                 fields=fields,
             )
-            hits = _get(results, "result", {})
-            hits = _get(hits, "hits", []) or []
+            if rerank:
+                kwargs["rerank"] = {"model": RERANK_MODEL, "top_n": 20, "rank_fields": ["text"],
+                                    "query": query.strip()}
+            return self._index.search(**kwargs)
 
-            seen_text = set()
-            for hit in hits:
-                fields_map = _get(hit, "fields", {}) or {}
-                age_relevance = str(_get(fields_map, "age_relevance", "all") or "all")
-                if age_relevance not in {"all", age_category}:
-                    continue
-                text = (
-                    _get(fields_map, "text")
-                    or _get(fields_map, "chunk_text")
-                    or _get(fields_map, "content")
-                    or ""
-                )
-                if not text or text.strip() in seen_text:  # skip duplicate passages
-                    continue
-                seen_text.add(text.strip())
-                matches.append(
-                    {
-                        "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
-                        "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
-                        "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or _get(fields_map, "document_name") or "SHS knowledge base (curated FAQ)",
-                        "verified_source": _get(fields_map, "verified_source") or _get(fields_map, "source") or "",
-                        "topic": _get(fields_map, "topic", ""),
-                        "age_relevance": age_relevance,
-                        "text": text,
-                    }
-                )
-
-            if not matches:
-                for hit in hits:
-                    fields_map = _get(hit, "fields", {}) or {}
-                    text = (
-                        _get(fields_map, "text")
-                        or _get(fields_map, "chunk_text")
-                        or _get(fields_map, "content")
-                        or ""
-                    )
-                    if not text:
-                        continue
-                    matches.append(
-                        {
-                            "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
-                            "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
-                            "source": _get(fields_map, "source") or _get(fields_map, "verified_source") or _get(fields_map, "document_name") or "SHS knowledge base (curated FAQ)",
-                            "verified_source": _get(fields_map, "verified_source") or _get(fields_map, "source") or "",
-                            "topic": _get(fields_map, "topic", ""),
-                            "age_relevance": _get(fields_map, "age_relevance", "all") or "all",
-                            "text": text,
-                        }
-                    )
-
-            return matches[:top_k]
+        reranked = True
+        try:
+            try:
+                results = _run(rerank=True)
+            except Exception as exc:  # reranker unavailable -> plain semantic search
+                print(f"[pinecone_rag] rerank failed, using plain search: {type(exc).__name__}: {exc}", flush=True)
+                reranked = False
+                results = _run(rerank=False)
         except Exception as exc:  # keep the chat working, but make the failure visible in logs
             print(f"[pinecone_rag] search failed: {type(exc).__name__}: {exc}", flush=True)
             self._error = f"{type(exc).__name__}: {exc}"
             return []
+
+        hits = _get(_get(results, "result", {}), "hits", []) or []
+        matches: List[Dict] = []
+        seen = set()
+        for hit in hits:
+            f = _get(hit, "fields", {}) or {}
+            age_relevance = str(_get(f, "age_relevance", "all") or "all")
+            if age_relevance not in {"all", age_category}:
+                continue
+            text = _tidy(_get(f, "text") or _get(f, "chunk_text") or _get(f, "content") or "")
+            if not text or _is_junk(text):
+                continue
+            key = re.sub(r"\W+", "", text.lower())[:160]  # same passage stored several times
+            if key in seen:
+                continue
+            seen.add(key)
+            matches.append({
+                "id": _get(hit, "_id", "") or _get(hit, "id", "") or "",
+                "score": float(_get(hit, "_score", None) or _get(hit, "score", 0.0) or 0.0),
+                "reranked": reranked,
+                "source": _get(f, "source") or _get(f, "verified_source") or _get(f, "document_name") or "",
+                "verified_source": _get(f, "verified_source") or "",
+                "document_name": _get(f, "document_name") or "",
+                "topic": _get(f, "topic", ""),
+                "age_relevance": age_relevance,
+                "text": text,
+            })
+            if len(matches) >= top_k:
+                break
+        return matches

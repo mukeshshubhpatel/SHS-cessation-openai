@@ -540,6 +540,8 @@ export function App() {
           } else if (event === "done") {
             finished = true;
             ragDocsUsed = Number(data.rag_docs_used ?? ragDocsUsed ?? 0);
+            // The server's final text has stock chatbot phrases trimmed; prefer it over the raw stream.
+            if (typeof data.final === "string" && data.final.trim()) assistantText = data.final;
             setStatus("Complete");
             setDrafts((prev) => ({ ...prev, [sessionId]: "" }));
             if (currentSessionRef.current === sessionId) {

@@ -21,7 +21,11 @@ from core.pinecone_rag import PineconeRAG
 from core.conversation_summarizer import ConversationSummarizer
 from core.memory_store import MemoryStore
 
-MODEL = "gpt-4o-mini"
+# Answer model. gpt-4o-mini is the cheapest chat model on this account; set CHAT_MODEL to switch
+# (e.g. gpt-5.4-mini for stronger answers at roughly 5-7x the price).
+MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini")
+# Model that turns follow-ups ("what about the car?") into a full search query (only called for follow-ups).
+REWRITE_MODEL = os.getenv("REWRITE_MODEL", "gpt-4o-mini")
 
 _ENV_PATH = Path(__file__).parent / ".env"
 _ENV_TXT_PATH = Path(__file__).parent / ".env.txt"
@@ -49,7 +53,7 @@ openai_client = OpenAI(api_key=OPENAI_API_KEY)
 store = MemoryStore(Path(__file__).parent / "logs" / "conversation_memory.sqlite")
 context_manager = ContextManager(recent_min=4, recent_max=8)
 summarizer = ConversationSummarizer()
-budgeter = TokenBudgeter(max_input_tokens=1800)
+budgeter = TokenBudgeter(max_input_tokens=int(os.getenv("MAX_INPUT_TOKENS", "6000")))
 retrieval_manager = RetrievalManager(store)
 prompt_builder = PromptBuilder(MEDICAL_PREFIX)
 pinecone_rag = PineconeRAG(
@@ -62,6 +66,8 @@ pinecone_rag = PineconeRAG(
 
 # Pinecone matches below this similarity are treated as "not relevant" (llama-text-embed-v2 cosine).
 MIN_RAG_SCORE = float(os.getenv("MIN_RAG_SCORE", "0.2"))
+# Passages the reranker scores below this (0-1 scale) are off-topic and dropped.
+MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.08"))
 
 app = FastAPI(title="SHS Chat API", version="1.0.0")
 app.add_middleware(
@@ -101,20 +107,20 @@ def _small_talk_reply(query: str) -> Optional[str]:
     if not q or len(q.split()) > 6 or _is_shs_related(q):
         return None
     if _GREETING.match(q):
-        return ("Hi there! 👋 I'm here to help you protect your child from secondhand smoke and to support "
-                "you if you're thinking about quitting. What would you like to talk about?")
+        return ("Hi, welcome. I can answer questions about secondhand smoke and your child's health, or help "
+                "you plan a quit attempt. What's on your mind?")
     if _HOW_ARE_YOU.match(q):
-        return "I'm doing well, thanks for asking! How can I help you and your family today?"
+        return "Doing well, thanks. What would you like to talk about today?"
     if _THANKS.match(q):
-        return "You're welcome! Feel free to ask me anything else about keeping your child smoke-free."
+        return "You're welcome. I'm here whenever another question comes up."
     if _BYE.match(q):
-        return "Take care! Come back anytime you have questions. Every step toward a smoke-free home matters."
+        return "Take care of yourself and your family. Come back any time."
     if _WHO.match(q) or _WHO.match(q + "?"):
         return ("I'm a support assistant for parents and caregivers. I can explain how secondhand and thirdhand "
                 "smoke affect children, share practical ways to keep your home and car smoke-free, and help "
                 "you plan a quit attempt. What would you like to know?")
     if _ACK.match(q):
-        return "Is there anything else you'd like to know about protecting your child from smoke?"
+        return "Okay. What else would you like to go over?"
     return None
 
 
@@ -127,13 +133,18 @@ def _source_name(d: Dict) -> str:
         val = re.sub(r"\.(pdf|docx?)$", "", str(d.get(key) or "").strip(), flags=re.I)
         if val.lower() not in _GENERIC_SOURCES:
             return val
-    return "SHS knowledge base"
+    return "SHS clinic FAQ"
 
 
-def _sources_footer(docs: List[Dict]) -> str:
-    """Numbered source list matching the [n] markers in the evidence block (same numbering)."""
+def _sources_footer(docs: List[Dict], answer: str = "") -> str:
+    """Source list for the [n] markers the answer actually used (same numbering as the evidence block)."""
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", answer or "")}
     groups: Dict[str, List[int]] = {}
-    for i, d in enumerate(docs[:5], 1):
+    for i, d in enumerate(docs[:6], 1):
+        if cited and i not in cited:
+            continue
+        if not cited and float(d.get("score", 0.0)) < 0.3:  # no markers: list only clearly relevant passages
+            continue
         groups.setdefault(_source_name(d), []).append(i)
     lines = ["".join(f"[{n}]" for n in nums) + f" {name}" for name, nums in groups.items()]
     return ("\n\n**Sources**\n" + "\n".join(lines)) if lines else ""
@@ -141,9 +152,65 @@ def _sources_footer(docs: List[Dict]) -> str:
 
 def _fallback_evidence(query: str) -> str:
     return (
-        "NO SOURCES AVAILABLE for this question. Answer from widely accepted CDC/NHS/WHO guidance only, "
-        "avoid speculation, and do NOT use bracketed citation numbers such as [1]."
+        "(No passage in the knowledge base matched this question. Answer only from settled CDC/AAP/NHS/WHO "
+        "guidance, say if the answer depends on their situation, and do NOT use [n] markers.)"
     )
+
+
+_FILLER_START = re.compile(
+    r"^(great question|good question|certainly|absolutely|of course|sure thing|i understand( your concern)?|"
+    r"i'm glad you asked|thanks for asking|that's a (great|good|really good) question)[^.!?\n]*[.!?]\s*", re.I)
+_FILLER_END = re.compile(
+    r"\s*(i hope (this|that) helps|feel free to|let me know if|if you have any (other|more) questions|"
+    r"don't hesitate to|remember,? you('re| are) not alone)[^\n]*$", re.I)
+
+
+def _tidy_answer(text: str) -> str:
+    """Strip stock chatbot openers/closers that slip through the prompt."""
+    t = (text or "").translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
+    t = re.sub(r"\n{3,}", "\n\n", t).strip()
+    t = _FILLER_START.sub("", t, count=1)
+    for _ in range(2):
+        t = _FILLER_END.sub("", t).rstrip()
+    return t[:1].upper() + t[1:] if t else t
+
+
+def _chat_kwargs(max_out: int) -> Dict:
+    """gpt-5.x / o-series take reasoning_effort + max_completion_tokens (reasoning tokens count too)."""
+    if MODEL.startswith(("gpt-5", "o1", "o3", "o4")):
+        return {"reasoning_effort": os.getenv("REASONING_EFFORT", "low"), "max_completion_tokens": max_out + 2000}
+    return {"temperature": 0.3, "max_tokens": max_out}
+
+
+_FOLLOWUP = re.compile(r"\b(it|its|it's|that|this|those|these|them|they|there|what about|how about|and if|same|also)\b", re.I)
+
+
+def _standalone_query(query: str, history: List[Dict]) -> str:
+    """Rewrite a follow-up into a self-contained search query using the last few turns."""
+    turns = [m for m in history if m.get("role") in ("user", "assistant")][-4:]
+    if not turns:
+        return query
+    # Only spend a call on messages that lean on earlier turns: short ones or ones with "it/that/what about".
+    if len(query.split()) > 12 and not _FOLLOWUP.search(query):
+        return query
+    convo = "\n".join(f"{m['role']}: {(m.get('text') or '')[:400]}" for m in turns)
+    try:
+        rsp = openai_client.chat.completions.create(
+            model=REWRITE_MODEL,
+            messages=[
+                {"role": "system", "content": (
+                    "Rewrite the parent's latest message as one standalone search query about secondhand smoke, "
+                    "children's health or quitting smoking, filling in what 'it', 'that', 'the car' etc. refer to "
+                    "from the conversation. If it is already standalone, return it unchanged. Output only the query.")},
+                {"role": "user", "content": f"Conversation:\n{convo}\n\nLatest message: {query}"},
+            ],
+            temperature=0, max_tokens=60, timeout=15,
+        )
+        out = (rsp.choices[0].message.content or "").strip().strip('"')
+        return out or query
+    except Exception as exc:  # noqa: BLE001
+        print(f"[api_server] query rewrite failed: {type(exc).__name__}: {exc}")
+        return query
 
 
 def _response_directive(query: str) -> str:
@@ -167,8 +234,8 @@ def _max_tokens_for_query(query: str) -> int:
     detailed = any(term in q for term in ["1000 words", "1000-word", "1,000 words", "long answer", "detailed", "essay"])
     paragraph = any(term in q for term in ["paragraph", "paragraphs"])
     if detailed or paragraph or len(q.split()) > 18:
-        return 1200
-    return 520
+        return 1600
+    return 700
 
 
 def _looks_incomplete(text: str) -> bool:
@@ -242,41 +309,28 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
 
     rag_docs: List[Dict] = []
     cache_hit = False
-    if True:  # retrieve for every real question; small talk already returned above
-        cache_key = retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", query)
-        cached = store.get_retrieval_cache(cache_key)
-        if cached is not None:
-            rag_docs = cached
-            cache_hit = True
-        else:
-            pinecone_docs = pinecone_rag.search(query, "adult" if age_tier == 3 else "teen", top_k=8)
-            pinecone_docs = [d for d in pinecone_docs if float(d.get("score", 0.0)) >= MIN_RAG_SCORE]
-            if pinecone_docs:
-                rag_docs = retrieval_manager.rerank_dedupe(query, pinecone_docs, keep=5)
-                store.upsert_retrieval_cache(cache_key, rag_docs)
-            else:
-                # Lightweight lexical fallback retrieval from prior assistant facts.
-                scored = []
-                q_terms = set(re.findall(r"\w+", query.lower()))
-                for m in history[-30:]:
-                    if m.get("role") != "assistant":
-                        continue
-                    txt = (m.get("text") or "").strip()
-                    if not txt:
-                        continue
-                    terms = set(re.findall(r"\w+", txt.lower()))
-                    inter = len(q_terms & terms)
-                    if inter > 0:
-                        scored.append({"text": txt, "score": inter / max(1, len(q_terms)), "source": "Session"})
-                rag_docs = retrieval_manager.rerank_dedupe(query, scored, keep=5)
-                if rag_docs:
-                    store.upsert_retrieval_cache(cache_key, rag_docs)
+    search_query = _standalone_query(query, history)
+    cache_key = "v2:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
+    cached = store.get_retrieval_cache(cache_key)
+    if cached is not None:
+        rag_docs = cached
+        cache_hit = True
+    else:
+        found = pinecone_rag.search(search_query, "adult" if age_tier == 3 else "teen", top_k=10)
+        found = [
+            d for d in found
+            if float(d.get("score", 0.0)) >= (MIN_RERANK_SCORE if d.get("reranked") else MIN_RAG_SCORE)
+        ]
+        rag_docs = retrieval_manager.rerank_dedupe(search_query, found, keep=6)
+        if rag_docs:
+            store.upsert_retrieval_cache(cache_key, rag_docs)
+    print(f"[api_server] q={query!r} search={search_query!r} docs={[round(float(d.get('score', 0)), 2) for d in rag_docs]}")
 
-    evidence = retrieval_manager.evidence_block(rag_docs, max_items=5) or _fallback_evidence(query)
+    evidence = retrieval_manager.evidence_block(rag_docs, max_items=6) or _fallback_evidence(query)
 
     sections = {
         "system_prompt": MEDICAL_PREFIX,
-        "safety_rules": "No unsafe advice. No acquisition instructions for minors. Use grounded facts only.",
+        "safety_rules": "No unsafe advice. No help for minors to obtain tobacco or vapes. Use grounded facts only.",
         "user_query": query,
         "recent_turns": ContextManager.recent_turns_text(ctx.recent_turns),
         "summary": ctx.summary_text,
@@ -287,8 +341,8 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     budget = budgeter.fit(
         sections,
         priorities=[
-            "system_prompt", "safety_rules", "user_query", "recent_turns",
-            "summary", "memory", "rag_evidence", "followup_link",
+            "system_prompt", "safety_rules", "user_query", "rag_evidence",
+            "recent_turns", "memory", "summary", "followup_link",
         ],
     )
 
@@ -307,10 +361,9 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
     stream = _create_with_retry(
         model=MODEL,
         messages=messages,
-        temperature=0.1,
-        max_tokens=_max_tokens_for_query(query),
         stream=True,
         timeout=120,
+        **_chat_kwargs(_max_tokens_for_query(query)),
     )
     full = ""
     for chunk in stream:
@@ -320,34 +373,10 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
             yield _sse("token", {"text": delta})
             await asyncio.sleep(0)
 
-    cleaned = re.sub(r"\n{3,}", "\n\n", full).strip()
-    if not any(d.get("source") != "Session" for d in rag_docs):
+    cleaned = _tidy_answer(full)
+    if not rag_docs:
         cleaned = re.sub(r"\s?\[\d+(?:\]\[\d+)*\]", "", cleaned)  # no sources -> no citation markers
-    if _looks_incomplete(cleaned):
-        completion_messages = [
-            {"role": "system", "content": MEDICAL_PREFIX},
-            {
-                "role": "user",
-                "content": (
-                    f"Complete this response naturally without repeating earlier points.\n\n"
-                    f"Original question: {query}\n\n"
-                    f"Current draft:\n{cleaned}\n\n"
-                    "Write only the missing continuation in 1-3 short sentences."
-                ),
-            },
-        ]
-        completion_rsp = _create_with_retry(
-            model=MODEL,
-            messages=completion_messages,
-            temperature=0.1,
-            max_tokens=220 if _max_tokens_for_query(query) > 520 else 120,
-            timeout=60,
-        )
-        extra = (completion_rsp.choices[0].message.content or "").strip() if completion_rsp.choices else ""
-        if extra:
-            cleaned = f"{cleaned} {extra}".strip()
-            yield _sse("token", {"text": f" {extra}"})
-    footer = _sources_footer([d for d in rag_docs if d.get("source") != "Session"])
+    footer = _sources_footer(rag_docs, cleaned)
     if footer:
         cleaned = f"{cleaned}{footer}"
         yield _sse("token", {"text": footer})
@@ -377,7 +406,8 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
             "session_id": session_id,
             "rag_docs_used": len(rag_docs),
             "trimmed_context": budget.trimmed_context,
-            "sources": [d.get("verified_source") or d.get("source") for d in rag_docs],
+            "sources": [_source_name(d) for d in rag_docs],
+            "search_query": search_query,
         },
     )
 
