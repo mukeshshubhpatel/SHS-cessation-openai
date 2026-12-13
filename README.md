@@ -166,11 +166,11 @@ The app runs as two Render services:
 
 1. **Create the backend:** in Render choose **New > Blueprint**, pick this repo, and Render reads
    `render.yaml`. Enter `OPENAI_API_KEY` and the Pinecone values when asked. Never commit keys.
-2. **Point the frontend at it:** on the static site, add the environment variable
-   `VITE_API_BASE=https://<backend-name>.onrender.com` (no trailing slash), then
-   **Manual Deploy > Clear build cache & deploy**. Vite bakes the value in at build time.
+2. **Redeploy the frontend:** `frontend/.env.production` already sets
+   `VITE_API_BASE=https://shs-cessation-api.onrender.com`, so on the static site just run
+   **Manual Deploy > Clear build cache & deploy**. If Render gave the backend a different URL,
+   set `VITE_API_BASE` on the static site instead (the dashboard value overrides the file).
 3. **Check:** `https://<backend-name>.onrender.com/health` should return `{"ok": true, ...}`.
 
 `ALLOWED_ORIGINS` (comma-separated) limits which sites may call the API; leave it empty to allow all.
-Without `VITE_API_BASE` the frontend calls `http://localhost:8000`, which is right for local work
-but fails for visitors. The free plan sleeps after inactivity, so the first reply can take ~50 s.
+`npm run dev` ignores `.env.production`, so local work still calls `http://localhost:8000`. The free plan sleeps after inactivity, so the first reply can take ~50 s.

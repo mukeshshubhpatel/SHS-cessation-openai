@@ -1,6 +1,6 @@
 # Render Blueprint for the SHS chat backend (FastAPI).
 # The existing static site (shs-cessation-openai.onrender.com) keeps serving the React frontend;
-# set its VITE_API_BASE environment variable to this service's URL and redeploy it.
+# frontend/.env.production points it at https://shs-cessation-api.onrender.com; redeploy it after this service is live.
 services:
   - type: web
     name: shs-cessation-api
