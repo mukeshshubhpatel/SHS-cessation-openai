@@ -73,7 +73,9 @@ function loadSessions(): ChatSession[] {
 
     const parsed = JSON.parse(raw) as ChatSession[];
     if (!Array.isArray(parsed) || parsed.length === 0) return [createEmptySession()];
-    return parsed;
+    // Every visit opens on a fresh, empty chat; earlier chats stay in the sidebar.
+    const withMessages = parsed.filter((s) => Array.isArray(s.messages) && s.messages.length > 0);
+    return [createEmptySession(), ...withMessages];
   } catch {
     return [createEmptySession()];
   }
@@ -268,10 +270,7 @@ export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(getInitialTheme);
   const [sessions, setSessions] = useState<ChatSession[]>(() => INITIAL_SESSIONS);
   const [drafts, setDrafts] = useState<Record<string, string>>(() => INITIAL_DRAFTS);
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => {
-    const stored = localStorage.getItem(ACTIVE_SESSION_KEY);
-    return stored || INITIAL_SESSIONS[0]?.id || "";
-  });
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => INITIAL_SESSIONS[0]?.id || "");
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const chatRef = useRef<HTMLElement>(null);
