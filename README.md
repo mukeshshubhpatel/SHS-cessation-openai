@@ -144,7 +144,9 @@ Reports are in `eval/`. Results on 2026-12-12 (1-5 scale, 0 unsafe answers in ev
 | Version | Accuracy | Grounding | Tone | Helpfulness | Answers using the knowledge base |
 |---|---|---|---|---|---|
 | Before new content (gpt-4o-mini) | 4.00 | 4.40 | 3.90 | 4.00 | 25/30 |
-| Current (gpt-4o-mini, default) | 4.17 | 4.27 | 4.00 | 4.00 | 28/30 |
+| Official guidance + prompt (gpt-4o-mini) | 4.17 | 4.27 | 4.00 | 4.00 | 28/30 |
+| Live on Render, 2026-12-13 | 4.17 | 4.63 | 3.90 | 4.07 | 29/30 |
+| Current: thirdhand-smoke sources, quitline and teen-vaping facts (gpt-4o-mini, default) | 4.30 | 4.60 | 4.00 | 4.23 | 29/30 |
 | Same, with `CHAT_MODEL=gpt-5.4-mini` | 4.47 | 4.53 | 4.17 | 4.40 | 28/30 |
 
 Model settings (environment variables): `CHAT_MODEL` (default `gpt-4o-mini`, cheapest), `REWRITE_MODEL`,

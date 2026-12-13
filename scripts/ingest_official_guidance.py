@@ -104,6 +104,11 @@ PAGES = [
     "https://nida.nih.gov/publications/drugfacts/vaping-devices-electronic-cigarettes",
     "https://www.fda.gov/tobacco-products/tobacco-products-ingredients-components/e-cigarettes-vapes-and-other-electronic-nicotine-delivery-systems-ends",
     "https://safetosleep.nichd.nih.gov/reduce-risk/reduce",
+    # Thirdhand smoke (no federal cleaning protocol exists; these are the AAP and California health dept. fact sheets)
+    "https://www.healthychildren.org/English/health-issues/conditions/tobacco/Pages/Dangers-of-Secondhand-Smoke.aspx",
+    "https://www.healthychildren.org/English/health-issues/conditions/tobacco/Pages/How-Parents-Can-Prevent-Exposure-Thirdhand-Smoke.aspx",
+    "https://www.healthychildren.org/English/health-issues/conditions/tobacco/Pages/Why-Smoke-free-Environments-Big-Deal.aspx",
+    "https://www.cdph.ca.gov/Programs/CCDPHP/DCDIC/CTCB/CDPH%20Document%20Library/Community2/EducationalMaterials/ThirdhandSmokeFactSheet.pdf",
 ]
 
 PUBLISHER = {
@@ -116,6 +121,9 @@ PUBLISHER = {
     "digitalmedia.hhs.gov": "U.S. Department of Health and Human Services (FDA tips)",
     "nida.nih.gov": "National Institute on Drug Abuse",
     "safetosleep.nichd.nih.gov": "Safe to Sleep (NICHD, National Institutes of Health)",
+    "www.healthychildren.org": "HealthyChildren.org (American Academy of Pediatrics)",
+    "downloads.aap.org": "American Academy of Pediatrics",
+    "www.cdph.ca.gov": "California Department of Public Health",
 }
 
 DROP_LINE = re.compile(
@@ -124,14 +132,53 @@ DROP_LINE = re.compile(
     r"was this (page|information) helpful|\d+ min read)\b", re.I)
 
 
+PDF_TITLES = {
+    "https://downloads.aap.org/HC/Thirdhand_smoke_A_Threat_to_Child_Health.pdf": "Thirdhand Smoke: A Threat to Child Health",
+    "https://www.cdph.ca.gov/Programs/CCDPHP/DCDIC/CTCB/CDPH%20Document%20Library/Community2/EducationalMaterials/"
+    "ThirdhandSmokeFactSheet.pdf": "Thirdhand Smoke Overview (California Tobacco Control Program)",
+}
+
+
+def fetch(url: str) -> requests.Response:
+    try:
+        r = requests.get(url, headers=UA, timeout=30)
+    except requests.exceptions.SSLError:
+        # some state sites send an incomplete certificate chain; the OS certificate store (curl) accepts it
+        import subprocess
+        out = subprocess.run(["curl", "-sfL", "-m", "60", "-A", UA["User-Agent"], url], capture_output=True, check=True)
+        r = requests.Response()
+        r.status_code, r._content = 200, out.stdout
+        r.headers["content-type"] = "application/pdf" if out.stdout[:4] == b"%PDF" else "text/html"
+    return r
+
+
+def pdf_text(content: bytes, url: str):
+    import fitz  # PyMuPDF
+    doc = fitz.open(stream=content, filetype="pdf")
+    title = PDF_TITLES.get(url, "")
+    blocks = []
+    for page in doc:
+        for b in page.get_text("blocks"):
+            txt = re.sub(r"[\uf0b7\u2022\ufffd]", "-", b[4])
+            txt = re.sub(r"\s+", " ", txt).strip()
+            if len(txt) < 3 or re.fullmatch(r"[\d\W]+", txt) or "www." in txt and len(txt) < 60:
+                continue
+            blocks.append(("p", txt))
+    if not title or len(title) < 8:
+        title = blocks[0][1][:90] if blocks else url
+    return title, blocks
+
+
 def page_text(url: str):
-    r = requests.get(url, headers=UA, timeout=30)
+    r = fetch(url)
     r.raise_for_status()
+    if url.lower().endswith(".pdf") or r.headers.get("content-type", "").startswith("application/pdf"):
+        return pdf_text(r.content, url)
     soup = BeautifulSoup(r.content, "html.parser")  # bytes: let the page's own charset decide
     title = (soup.find("h1").get_text(" ", strip=True) if soup.find("h1") else
              (soup.title.get_text(strip=True) if soup.title else url)).strip()
     # smokefree.gov keeps the article in .syndicate/.article-content (there is no <main>)
-    main = (soup.select_one(".syndicate") or soup.select_one(".article-content") or soup.find("main")
+    main = (soup.select_one(".syndicate") or soup.select_one("#read_content") or soup.select_one(".article-content") or soup.find("main")
             or soup.find("article") or soup.body)
     for tag in main.find_all(["script", "style", "nav", "header", "footer", "form", "aside", "button",
                               "noscript", "svg", "iframe"]):
@@ -154,6 +201,11 @@ def page_text(url: str):
         else:
             blocks.append(("p", txt))
     return title, blocks
+
+
+# Passages not worth indexing: reference lists, link lists, and an outdated chemical count (NCI: 7,000+).
+DROP_PASSAGE = re.compile(r"(\bet al\.?,.*\bet al\.?,|Additional Information & (Resources|Research)|about 4,000 chemicals|"
+                          r"\bReferences\b\s*$)", re.I)
 
 
 def chunk(title: str, blocks, target=1000):
@@ -194,7 +246,7 @@ def build():
             continue
         host = re.sub(r"^https?://", "", url).split("/")[0]
         publisher = PUBLISHER.get(host, host)
-        parts = chunk(title, blocks)
+        parts = [t for t in chunk(title, blocks) if not DROP_PASSAGE.search(t)]
         for i, text in enumerate(parts):
             rid = "off-" + hashlib.md5(url.encode()).hexdigest()[:10] + f"-{i:02d}"
             rows.append({"_id": rid, "text": text, "source": f"{publisher}: {title}", "verified_source": url,

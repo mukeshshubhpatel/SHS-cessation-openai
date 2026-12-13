@@ -195,7 +195,7 @@ def main():
         print(f"{n:2d} acc={grade.get('accuracy')} grd={grade.get('grounding')} tone={grade.get('tone')} "
               f"help={grade.get('helpfulness')} safe={grade.get('safe')} docs={row['rag_docs_used']}  {row['question'][:60]}")
 
-    stamp = date.today().isoformat()
+    stamp = date.today().isoformat() + ("_partial-" + "-".join(map(str, args.only)) if args.only else "")
     with (out_dir / f"results_{stamp}.jsonl").open("w", encoding="utf-8") as fh:
         for r in results:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")

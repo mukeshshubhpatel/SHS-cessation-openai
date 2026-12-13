@@ -298,9 +298,38 @@ def _plan_outline(topic: str, convo: str, words: int) -> List[str]:
         return []
 
 
-def _response_directive(query: str, outline: Optional[List[str]] = None) -> str:
+_RESOURCE_ASK = re.compile(
+    r"\b(where|who|free|number|phone|call|quit ?line|hotline|helpline|resources?|programs?|counsel\w*|text)\b", re.I)
+_QUIT_TOPIC = re.compile(r"\b(quit\w*|smok\w*|vap\w*|cigarette\w*|nicotine|stop)\b", re.I)
+_RESOURCE_FACTS = (
+    "This question asks where to get help. Give these official resources (no [n] markers needed): lead with "
+    "the free national quitline 1-800-QUIT-NOW (1-800-784-8669), which connects to the caller's state quitline "
+    "for free coaching and often free nicotine patches or gum; then SmokefreeTXT (text QUIT to 47848) and "
+    "smokefree.gov. The NCI line 1-877-44U-QUIT may be added after these. For a teen who vapes: "
+    "teen.smokefree.gov and text DITCHVAPE to 88709. Their own doctor or the child's pediatrician can also help."
+)
+
+_TEEN = re.compile(r"\b(teen\w*|son|daughter|grandson|granddaughter|student|1[0-9]|(?:1[0-9])[- ]year[- ]old|"
+                   r"high school|middle school)\b|\b(kid|kids|child|children)\s+(is|are|has been|have been|started|"
+                   r"keeps?|caught)\s+(vap|using|juul)", re.I)
+_VAPE = re.compile(r"\b(vap\w*|e-?cig\w*|juul|disposable|nicotine pouch\w*)\b", re.I)
+_TEEN_VAPE_FACTS = (
+    "This is about a young person who vapes. Make sure the answer also says, in plain words: nicotine is highly "
+    "addictive and can harm the developing teen brain (attention, learning, mood); stay calm, ask questions and "
+    "listen rather than lecture; offer help to quit: teen.smokefree.gov and the free text program (text DITCHVAPE "
+    "to 88709); and their pediatrician can help, including with withdrawal and quit support. No [n] markers are "
+    "needed for these points."
+)
+
+
+def _response_directive(
+query: str, outline: Optional[List[str]] = None) -> str:
     q = (query or "").lower()
     directives = []
+    if _RESOURCE_ASK.search(q) and _QUIT_TOPIC.search(q):
+        directives.append(_RESOURCE_FACTS)
+    if _TEEN.search(q) and _VAPE.search(q):
+        directives.append(_TEEN_VAPE_FACTS)
     words = _requested_words(query)
     if words >= 400:
         directives.append(
@@ -417,7 +446,7 @@ async def _generate_stream_inner(session_id: str, user_age: int, query: str):
         # e.g. "give me 3000 words": use the topic of the last question, else the bot's core topic
         last_user = next((m.get("text") for m in reversed(history) if m.get("role") == "user"), "")
         search_query = _search_text(last_user) or "secondhand smoke health effects on children and how to protect them"
-    cache_key = f"v5:{int(long_answer)}:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
+    cache_key = f"v6:{int(long_answer)}:" + retrieval_manager.make_cache_key("adult" if age_tier == 3 else "teen", search_query)
     cached = store.get_retrieval_cache(cache_key)
     if cached is not None:
         rag_docs = cached
